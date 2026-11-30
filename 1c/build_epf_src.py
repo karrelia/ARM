@@ -73,6 +73,7 @@ COLS = [
     ('ЄПоказник', 'Є показник', T_BOOL, False, True),
     ('Помилка', 'Помилка', T_BOOL, False, True),
     ('Попередження', 'Попередження', T_BOOL, False, True),
+    ('Проблема', 'Помилка або попередження', T_BOOL, False, True),
     ('ЄПопФайл', 'Є попередній у файлі', T_BOOL, False, True),
     ('ВжеВ1С', 'Уже в 1С', T_BOOL, False, True),
     ('Дод', 'Додаткові параметри', T_STR, False, True),
@@ -112,7 +113,7 @@ def build_form():
     items.append(input_field('ДатаПоказань', 'ДатаПоказань', 'Звітний місяць (будь-яка дата місяця)',
                              events=ev(('OnChange', 'ДатаПоказаньПриИзменении'))))
     items.append(check_field('Проводити', 'Проводити', 'Проводити документи', right=True))
-    items.append(check_field('ЛишеПроблемні', 'ЛишеПроблемні', 'Показати лише помилки (що треба виправити)', right=True,
+    items.append(check_field('ЛишеПроблемні', 'ЛишеПроблемні', 'Показати лише помилки й попередження (що треба виправити)', right=True,
                              events=ev(('OnChange', 'ЛишеПроблемніПриИзменении'))))
     items.append('<LabelField name="Підсумок" id="%d"><DataPath>Підсумок</DataPath><TitleLocation>None</TitleLocation>%s</LabelField>'
                  % (ID(), extras('Підсумок')))
