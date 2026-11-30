@@ -139,6 +139,7 @@ def build_form():
              '<ContextMenu name="ДанныеКонтекстноеМеню" id="%d"/>'
              '<AutoCommandBar name="ДанныеКоманднаяПанель" id="%d"><ChildItems>%s</ChildItems></AutoCommandBar>'
              '<ExtendedTooltip name="ДанныеРасширеннаяПодсказка" id="%d"/>%s%s%s'
+             '<Events><Event name="Selection">ДанныеВыбор</Event></Events>'
              '<ChildItems>%s</ChildItems></Table>'
              % (tid, ID(), ID(), bar, ID(),
                 add(('SearchStringAddition', 'СтрокаПоиска'), 'SearchStringRepresentation'),
