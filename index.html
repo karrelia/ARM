@@ -2768,7 +2768,7 @@ class Component extends DCLogic {
   // робітника підхопив оновлення. Міняючи її, ОДНОЧАСНО оновіть APP_VERSION у
   // sw.js — звідти будується ім'я кешу оболонки, тож один bump і показує тост
   // «є оновлення», і скидає старий кеш. Парність перевіряє tests/check-app.js.
-  static get APP_VERSION(){ return '2026.12.01.1'; }
+  static get APP_VERSION(){ return '2026.12.01.2'; }
   // Коли service worker нової версії перебирає контроль (стара вкладка відкрита),
   // показуємо тост із кнопкою перезавантаження — інакше робітник тижнями ходить
   // зі старою оболонкою й ніхто цього не бачить.
@@ -5463,7 +5463,7 @@ class Component extends DCLogic {
       const kx = this._houseKey(x);
       const y = this.db.houses.find(y => y !== x && n(y.account) === n(x.account) && n(y.meterNo) !== no
         && ((y.meterSwaps || []).some(w => n(w && w.oldNo) === no) || (Array.isArray(y.prevKeys) && y.prevKeys.includes(kx)))
-        && !(x.meterSwaps || []).some(w => n(w && w.newNo) === n(y.meterNo))
+        && !(x.meterSwaps || []).some(w => n(w && w.oldNo) === n(y.meterNo) && n(w && w.newNo) === no)
         && !(Array.isArray(x.prevKeys) && x.prevKeys.includes(this._houseKey(y))));
       if (y && !pairs.some(p => p.x === y)) pairs.push({ x, y });
     });
@@ -6681,12 +6681,15 @@ class Component extends DCLogic {
       }
       const h = findBy(w.oldNo);
       if (!h) return;                                   // вже застосовано або не наш прилад
-      if ((h.meterSwaps || []).some(same)) return;
+      // запис заміни вже є, і № новий — нічого робити; якщо № лишився СТАРИЙ
+      // (поверх заміни повернулась стара серверна картка) — доводимо до нового
+      const has = (h.meterSwaps || []).some(same);
+      if (has && !this._sameMeterNo(h.meterNo, w.oldNo)) return;
       // заміну вже має інша картка цього особового — h лише стара копія (дубль):
       // не робимо з неї другий «новий» прилад, її прибере _dropSwapStale
       if (this.db.houses.some(y => y !== h && this._sameMeterNo(y.meterNo, w.newNo) && (y.meterSwaps || []).some(same))) return;
       h.meterSwaps = Array.isArray(h.meterSwaps) ? h.meterSwaps : [];
-      h.meterSwaps.push({ date: w.date, oldNo: w.oldNo, oldLast: w.oldLast, newNo: w.newNo,
+      if (!has) h.meterSwaps.push({ date: w.date, oldNo: w.oldNo, oldLast: w.oldLast, newNo: w.newNo,
         init: w.init, by: w.by, at: w.at, prevBefore: w.prevBefore, initX: w.initX, beforeX: w.beforeX, newUnit: w.newUnit, newPov: w.newPov });
       h.meterNo = w.newNo; h.prevObc = w.init;
       this._setPrevX(h, w.initX);

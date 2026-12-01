@@ -384,7 +384,7 @@ function is_swapped_out($houses, $x, $xi) {
         if (!$hit && is_array($y['prevKeys'] ?? null) && in_array(house_key($x), $y['prevKeys'], true)) $hit = true;
         if (!$hit) continue;
         $back = false;
-        foreach ((is_array($x['meterSwaps'] ?? null) ? $x['meterSwaps'] : array()) as $w) { if (norm_s($w['newNo'] ?? '') === norm_s($y['meterNo'] ?? '')) { $back = true; break; } }
+        foreach ((is_array($x['meterSwaps'] ?? null) ? $x['meterSwaps'] : array()) as $w) { if (norm_s($w['oldNo'] ?? '') === norm_s($y['meterNo'] ?? '') && norm_s($w['newNo'] ?? '') === $no) { $back = true; break; } }
         if (!$back && is_array($x['prevKeys'] ?? null) && in_array(house_key($y), $x['prevKeys'], true)) $back = true;
         if (!$back) return true;
     }

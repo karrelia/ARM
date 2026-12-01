@@ -337,7 +337,7 @@ function isSwappedOut(houses, x){
   return (houses || []).some(y => y !== x && norm(y.account) === norm(x.account) && norm(y.meterNo) !== no
     && ((Array.isArray(y.meterSwaps) ? y.meterSwaps : []).some(w => norm(w && w.oldNo) === no)
         || (Array.isArray(y.prevKeys) && y.prevKeys.includes(kx)))
-    && !(Array.isArray(x.meterSwaps) ? x.meterSwaps : []).some(w => norm(w && w.newNo) === norm(y.meterNo))
+    && !(Array.isArray(x.meterSwaps) ? x.meterSwaps : []).some(w => norm(w && w.oldNo) === norm(y.meterNo) && norm(w && w.newNo) === no)
     && !(Array.isArray(x.prevKeys) && x.prevKeys.includes(houseKey(y))));
 }
 // прибрати вже створені такі дублі (показання на сервері з приладами не зв'язані)

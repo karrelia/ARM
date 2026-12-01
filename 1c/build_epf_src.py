@@ -112,6 +112,7 @@ def build_form():
                              events=ev(('StartChoice', 'ФайлЕксельНачалоВыбора'))))
     items.append(input_field('ДатаПоказань', 'ДатаПоказань', 'Звітний місяць (будь-яка дата місяця)',
                              events=ev(('OnChange', 'ДатаПоказаньПриИзменении'))))
+    items.append(input_field('ДатаДокументів', 'ДатаДокументів', 'Дата документів і показань (за замовчуванням — останній день місяця)'))
     items.append(check_field('Проводити', 'Проводити', 'Проводити документи', right=True))
     items.append(check_field('ЛишеПроблемні', 'ЛишеПроблемні', 'Показати лише помилки й попередження (що треба виправити)', right=True,
                              events=ev(('OnChange', 'ЛишеПроблемніПриИзменении'))))
@@ -151,7 +152,7 @@ def build_form():
     attrs = ['<Attribute name="Объект" id="1"><Type><v8:Type>cfg:ExternalDataProcessorObject.%s</v8:Type></Type>'
              '<MainAttribute>true</MainAttribute></Attribute>' % NAME]
     aid = 2
-    for (n, t, ty) in [('ФайлЕксель', 'Файл', T_STR), ('ДатаПоказань', 'Звітний місяць', T_DATE),
+    for (n, t, ty) in [('ФайлЕксель', 'Файл', T_STR), ('ДатаПоказань', 'Звітний місяць', T_DATE), ('ДатаДокументів', 'Дата документів', T_DATE),
                        ('Проводити', 'Проводити документи', T_BOOL), ('ЛишеПроблемні', 'Лише помилки', T_BOOL),
                        ('Підсумок', 'Підсумок', T_STR)]:
         attrs.append('<Attribute name="%s" id="%d"><Title>%s</Title><Type>%s</Type></Attribute>' % (n, aid, title(t), ty)); aid += 1

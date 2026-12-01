@@ -93,3 +93,16 @@ test('стара копія після звичайної зміни № у ка
   assert.equal(dropSwapStale(db), 1);
   assert.deepEqual(db.houses.map(h => h.meterNo), ['777']);
 });
+
+test('застаріла картка, що має запис заміни, але зі старим № — теж дубль', () => {
+  const { dropSwapStale } = require('../server.js');
+  const sw = { date: '2026-09-10', oldNo: '13751279', newNo: '62550020' };
+  const db = emptyDb();
+  db.houses = [H({ id: 1, account: 'П556', meterNo: '62550020', upAt: 50, meterSwaps: [sw] }),
+               H({ id: 2, account: 'П556', meterNo: '13751279', upAt: 40, meterSwaps: [sw] })];
+  assert.equal(dropSwapStale(db), 1);
+  assert.deepEqual(db.houses.map(h => h.meterNo), ['62550020']);
+  // справжнє повернення на старий прилад (пізніша заміна назад) — не дубль
+  db.houses.push(H({ id: 3, account: 'П556', meterNo: '13751279', upAt: 60, meterSwaps: [sw, { date: '2026-11-01', oldNo: '62550020', newNo: '13751279' }] }));
+  assert.equal(dropSwapStale(db), 0);
+});
