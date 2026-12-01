@@ -1681,10 +1681,20 @@ window.addEventListener('appinstalled', function () {
                   </sc-if>
                 </div>
                 <sc-if value="{{ a.editing }}" hint-placeholder-val="{{ false }}">
-                <div style="display:flex;align-items:center;gap:6px;margin-top:8px">
-                  <input inputmode="decimal" value="{{ a.editVal }}" onInput="{{ a.onEditVal }}" placeholder="показник" class="tnum" style="flex:1;min-width:0;height:38px;padding:0 11px;border:1px solid var(--primary);border-radius:10px;background:var(--surface);color:var(--ink);font-size:var(--t130);font-weight:800;text-align:center">
-                  <button onClick="{{ a.editSave }}" title="Зберегти" style="flex-shrink:0;height:38px;padding:0 13px;border-radius:10px;border:none;background:var(--primary);color:#fff;font-size:var(--t115);font-weight:800;cursor:pointer">✓</button>
-                  <button onClick="{{ a.editCancel }}" title="Скасувати" style="flex-shrink:0;height:38px;padding:0 11px;border-radius:10px;border:1px solid var(--line2);background:var(--surface);color:var(--ink);font-size:var(--t115);font-weight:700;cursor:pointer">✕</button>
+                <div style="margin-top:9px;border:1px solid var(--primBd);border-radius:11px;padding:9px 10px;background:var(--primTint)">
+                  <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(128px,1fr));gap:7px">
+                    <sc-for list="{{ a.editFields }}" as="ef" hint-placeholder-count="4">
+                    <label style="display:block;min-width:0">
+                      <span style="display:block;font-size:var(--t100);font-weight:700;color:var(--muted);margin-bottom:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{ ef.label }}</span>
+                      <input inputmode="decimal" value="{{ ef.val }}" onInput="{{ ef.onInput }}" data-ek="{{ ef.key }}" class="tnum" style="width:100%;height:38px;padding:0 9px;border:1px solid var(--inputBd);border-radius:9px;background:var(--surface);color:var(--ink);font-size:var(--t125);font-weight:700">
+                    </label>
+                    </sc-for>
+                  </div>
+                  <div style="font-size:var(--t100);font-weight:600;color:var(--muted2);margin-top:6px">Порожнє поле — параметр не знімали. Різниця й Гкал перерахуються самі.</div>
+                  <div style="display:flex;gap:7px;justify-content:flex-end;margin-top:8px">
+                    <button onClick="{{ a.editCancel }}" style="height:36px;padding:0 13px;border-radius:10px;border:1px solid var(--line2);background:var(--surface);color:var(--ink);font-size:var(--t115);font-weight:700;cursor:pointer">Скасувати</button>
+                    <button onClick="{{ a.editSave }}" style="height:36px;padding:0 15px;border-radius:10px;border:none;background:var(--primary);color:#fff;font-size:var(--t115);font-weight:800;cursor:pointer">✓ Зберегти</button>
+                  </div>
                 </div>
                 </sc-if>
                 <sc-if value="{{ a.hasPhotos }}" hint-placeholder-val="{{ false }}">
@@ -1844,15 +1854,26 @@ window.addEventListener('appinstalled', function () {
                 </div>
               </div>
               <sc-if value="{{ r.editing }}" hint-placeholder-val="{{ false }}">
-              <div style="display:flex;align-items:center;gap:7px;margin-top:9px">
-                <input inputmode="decimal" value="{{ r.editVal }}" onInput="{{ r.onEditVal }}" placeholder="показник" class="tnum" style="flex:1;min-width:0;height:42px;padding:0 12px;border:1px solid var(--primary);border-radius:11px;background:var(--surface);color:var(--ink);font-size:var(--t140);font-weight:800;text-align:center">
-                <button onClick="{{ r.editSave }}" title="Зберегти" style="flex-shrink:0;height:42px;padding:0 15px;border-radius:11px;border:none;background:var(--primary);color:#fff;font-size:var(--t120);font-weight:800;cursor:pointer">✓</button>
-                <button onClick="{{ r.editCancel }}" title="Скасувати" style="flex-shrink:0;height:42px;padding:0 13px;border-radius:11px;border:1px solid var(--line2);background:var(--chipBg);color:var(--ink);font-size:var(--t120);font-weight:700;cursor:pointer">✕</button>
-              </div>
-              </sc-if>
-              <div class="tnum" style="display:flex;gap:14px;margin-top:7px;font-size:var(--t115);font-weight:600;color:var(--muted2);flex-wrap:wrap">
-                <span>показник <b style="color:var(--ink)">{{ r.cur }}</b></span>
-                <span>попередній <b style="color:var(--ink)">{{ r.prev }}</b></span>
+                <div style="margin-top:9px;border:1px solid var(--primBd);border-radius:11px;padding:9px 10px;background:var(--primTint)">
+                  <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(128px,1fr));gap:7px">
+                    <sc-for list="{{ r.editFields }}" as="ef" hint-placeholder-count="4">
+                    <label style="display:block;min-width:0">
+                      <span style="display:block;font-size:var(--t100);font-weight:700;color:var(--muted);margin-bottom:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{ ef.label }}</span>
+                      <input inputmode="decimal" value="{{ ef.val }}" onInput="{{ ef.onInput }}" data-ek="{{ ef.key }}" class="tnum" style="width:100%;height:38px;padding:0 9px;border:1px solid var(--inputBd);border-radius:9px;background:var(--surface);color:var(--ink);font-size:var(--t125);font-weight:700">
+                    </label>
+                    </sc-for>
+                  </div>
+                  <div style="font-size:var(--t100);font-weight:600;color:var(--muted2);margin-top:6px">Порожнє поле — параметр не знімали. Різниця й Гкал перерахуються самі.</div>
+                  <div style="display:flex;gap:7px;justify-content:flex-end;margin-top:8px">
+                    <button onClick="{{ r.editCancel }}" style="height:36px;padding:0 13px;border-radius:10px;border:1px solid var(--line2);background:var(--surface);color:var(--ink);font-size:var(--t115);font-weight:700;cursor:pointer">Скасувати</button>
+                    <button onClick="{{ r.editSave }}" style="height:36px;padding:0 15px;border-radius:10px;border:none;background:var(--primary);color:#fff;font-size:var(--t115);font-weight:800;cursor:pointer">✓ Зберегти</button>
+                  </div>
+                </div>
+                </sc-if>
+              <div class="tnum" style="display:flex;gap:6px 14px;margin-top:7px;font-size:var(--t115);font-weight:600;color:var(--muted2);flex-wrap:wrap">
+                <sc-for list="{{ r.params }}" as="pm" hint-placeholder-count="4">
+                <span style="white-space:nowrap">{{ pm.label }} <b style="color:var(--ink)">{{ pm.val }}</b></span>
+                </sc-for>
                 <sc-if value="{{ r.editedShow }}" hint-placeholder-val="{{ false }}">
                 <span style="color:var(--primary);font-weight:700">✎ {{ r.editedTxt }}</span>
                 </sc-if>
@@ -2464,7 +2485,7 @@ class Component extends DCLogic {
     archDetail: false, archFrom: '', archTo: '', ovArchFrom: '', ovArchTo: '',   // архів показань: режим і період
     fopMonth: '', fopFilter: 'todo', fopQ: '', fopMarks: {}, fopCopied: '',      // оператор ФОП
     eNoConsumption: false, entryPhotos: [], photoView: null, dovExpanded: false, eDetails: false,
-    editReadId: null, editReadVal: '',
+    editReadId: null, editReadVal: '', editReadVals: {},
     swapHouseId: null, swapDate: '', swapOldLast: '', swapNewNo: '', swapNewInit: '0', swapErr: '',
     // решта показників ТЕПЛОЛІЧИЛЬНИКА при заміні (водомір — окремий прилад, не чіпаємо)
     swapOldVoda: '', swapOldNar: '', swapOldProst: '', swapNewVoda: '0', swapNewNar: '0', swapNewProst: '0',
@@ -2747,7 +2768,7 @@ class Component extends DCLogic {
   // робітника підхопив оновлення. Міняючи її, ОДНОЧАСНО оновіть APP_VERSION у
   // sw.js — звідти будується ім'я кешу оболонки, тож один bump і показує тост
   // «є оновлення», і скидає старий кеш. Парність перевіряє tests/check-app.js.
-  static get APP_VERSION(){ return '2026.11.27.2'; }
+  static get APP_VERSION(){ return '2026.12.01.1'; }
   // Коли service worker нової версії перебирає контроль (стара вкладка відкрита),
   // показуємо тост із кнопкою перезавантаження — інакше робітник тижнями ходить
   // зі старою оболонкою й ніхто цього не бачить.
@@ -7005,24 +7026,65 @@ class Component extends DCLogic {
     if (this.state.cloud && this.state.authUser) this.cloudSync(true);
   }
 
+  // поля правки показання: ключ запису → підпис (перші два — обов'язкові)
+  _editDefs(){
+    return [['cur', 'ТЕ, поточний'], ['prev', 'ТЕ, попередній'], ['voda', 'Вода, поточ., м³'], ['vodaPrev', 'Вода, попер., м³'],
+      ['robota', 'Наробіток, поточ.'], ['robotaPrev', 'Наробіток, попер.'], ['prostiy', 'Простій, поточ., год'], ['prostiyPrev', 'Простій, попер., год'],
+      ['vodomir', 'Водомір, поточ., м³'], ['vodomirPrev', 'Водомір, попер., м³'], ['vytraty', 'Витрата теплоносія'], ['potuzhnist', 'Миттєва потужність'],
+      ['tVhid', 't подачі, °C'], ['tVyhid', 't зворотки, °C']];
+  }
+  _editFields(){
+    const v = this.state.editReadVals || {};
+    return this._editDefs().map(([k, label]) => ({ key: k, label, val: v[k] == null ? '' : v[k],
+      onInput: (e) => { const x = e.target.value; this.setState(st => ({ editReadVals: { ...(st.editReadVals || {}), [k]: x } })); } }));
+  }
+  // усі зняті параметри показання для перегляду (порожні не показуємо)
+  _readingParams(r, unit){
+    const v = this._archVals(r), out = [];
+    const f = (x) => (x == null ? '' : this.fmt(x, Math.abs(x) >= 10000 ? 1 : (Math.abs(x) >= 100 ? 2 : 3)));
+    const add = (label, x) => { if (x != null) out.push({ label, val: f(x) }); };
+    const pair = (label, o) => { if (o.c == null) return; out.push({ label, val: f(o.c) + (o.p != null ? ' (попер. ' + f(o.p) + ', Δ ' + f(o.d) + ')' : '') }); };
+    add('показник', v.te.c); add('попередній', v.te.p); add('різниця, ' + (unit || 'Гкал'), v.te.d);
+    pair('вода, м³', v.voda); pair('наробіток', v.robota); pair('простій, год', v.prostiy); pair('водомір, м³', v.vodomir);
+    add('витрата', v.vytraty); add('потужність', v.potuzhnist); add('t подачі', v.tVhid); add('t зворотки', v.tVyhid);
+    if (r.by) out.push({ label: 'зняв', val: r.by });
+    return out;
+  }
   startEditReading(id){
     if (!this.canEditReading()) return;
     const r = (this.db && this.db.readings || []).find(x => x.id === id);
     if (!r) return;
-    this.setState({ editReadId: id, editReadVal: String(r.cur == null ? '' : r.cur) });
+    const vals = {};
+    this._editDefs().forEach(([k]) => { vals[k] = (r[k] == null || r[k] === '') ? '' : String(r[k]); });
+    this.setState({ editReadId: id, editReadVal: String(r.cur == null ? '' : r.cur), editReadVals: vals });
   }
-  cancelEditReading(){ this.setState({ editReadId: null, editReadVal: '' }); }
+  cancelEditReading(){ this.setState({ editReadId: null, editReadVal: '', editReadVals: {} }); }
   onEditReadVal(e){ this.setState({ editReadVal: e.target.value }); }
   saveEditReading(){
     if (!this.canEditReading()) return;
     const id = this.state.editReadId;
     const r = (this.db && this.db.readings || []).find(x => x.id === id);
     if (!r) { this.cancelEditReading(); return; }
-    const raw = String(this.state.editReadVal || '').trim().replace(',', '.');
-    if (raw === '' || isNaN(Number(raw))) { this.setState({ importOpen: true, importName: 'Корегування', importMeta: 'введіть число' }); return; }
-    const cur = this.num(raw);
-    if (cur === r.cur) { this.cancelEditReading(); return; }
-    const prev = (r.prev == null || r.prev === '') ? 0 : this.num(r.prev);
+    // усі параметри з форми: порожнє — параметр прибираємо (крім показника ТЕ)
+    const vals = this.state.editReadVals || {};
+    const parsed = {}; let bad = '';
+    this._editDefs().forEach(([k, label]) => {
+      const t = String(vals[k] == null ? '' : vals[k]).trim().replace(/\s+/g, '').replace(',', '.');
+      if (t === '') { parsed[k] = null; return; }
+      if (isNaN(Number(t))) { bad = bad || label; return; }
+      parsed[k] = this.num(t);
+    });
+    if (bad) { this.setState({ importOpen: true, importName: 'Корегування', importMeta: '«' + bad + '» — введіть число' }); return; }
+    if (parsed.cur == null) { this.setState({ importOpen: true, importName: 'Корегування', importMeta: 'введіть показник ТЕ' }); return; }
+    const same = (a, b) => (a == null || a === '') ? (b == null) : (b != null && Math.abs(Number(a) - b) < 1e-9);
+    if (this._editDefs().every(([k]) => same(r[k], parsed[k]))) { this.cancelEditReading(); return; }
+    const cur = parsed.cur;
+    const prev = parsed.prev == null ? 0 : parsed.prev;
+    this._editDefs().forEach(([k]) => {
+      if (k === 'cur') return;
+      if (k === 'prev') { r.prev = prev; return; }
+      if (parsed[k] == null) delete r[k]; else r[k] = parsed[k];
+    });
     r.cur = cur;
     r.delta = this.r3(cur - prev);
     // обсяг ТЕ — у Гкал: приріст у власних одиницях приладу (МВт/ГДж/кВт) треба
@@ -7037,7 +7099,7 @@ class Component extends DCLogic {
     const last = this._lastReading(r.houseId);
     if (last && last.id === r.id) { const h = this.db.houses.find(x => x.id === r.houseId); if (h && !r.isControl) h.prevObc = cur; }
     this._persist();
-    this.setState({ editReadId: null, editReadVal: '', rev: this.state.rev + 1,
+    this.setState({ editReadId: null, editReadVal: '', editReadVals: {}, rev: this.state.rev + 1,
       importOpen: true, importName: 'показання', importMeta: 'виправлено на ' + this.fmt(cur, 0) + ' · синхронізується бригаді' });
     if (this.state.cloud && this.state.authUser) this.cloudSync(true);
   }
@@ -8655,6 +8717,7 @@ class Component extends DCLogic {
               canEdit: this.canEditReading() && s.editReadId !== r.id,
               edit: () => this.startEditReading(r.id),
               editing: s.editReadId === r.id, editVal: s.editReadVal,
+              editFields: s.editReadId === r.id ? this._editFields() : [],
               onEditVal: (e) => this.onEditReadVal(e),
               editSave: () => this.saveEditReading(), editCancel: () => this.cancelEditReading(),
               canOcr, ocrBusy: s.ocrBusyId === r.id, ocrVerify: () => this.verifyPhoto(r.id),
@@ -8816,6 +8879,8 @@ class Component extends DCLogic {
         return {
           date: r.isControl ? 'Контрольне' : (r.date || '—'),
           gcal: g == null ? '—' : this.fmt(g, 0), cur: this.fmt(r.cur, 0), prev: this.fmt(r.prev, 0),
+          params: this._readingParams(r, r.unit || h.unit),
+          editFields: s.editReadId === r.id ? this._editFields() : [],
           fg: 'var(--ink)', bg: 'var(--chipBg)',
           // видаляти в архіві: адмін/старший — будь-яке; робітник — своє польове
           canDel: dCanDelMgr || (r.src === 'field' && (!r.by || !s.me || r.by === s.me)),
