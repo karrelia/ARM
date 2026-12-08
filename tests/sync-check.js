@@ -12,7 +12,12 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
+// ARM_BACKEND=php — той самий сценарій проти api.php (SQLite) на вбудованому
+// сервері PHP; ARM_PHP — шлях до php, ARM_PHP_INI — його php.ini (необов'язково)
+const BACKEND = process.env.ARM_BACKEND === 'php' ? 'php' : 'node';
+const PHP = process.env.ARM_PHP || 'php';
+const PHP_INI = process.env.ARM_PHP_INI ? ['-c', process.env.ARM_PHP_INI] : [];
 
 const ROOT = path.join(__dirname, '..');
 const PORT = 8790 + Math.floor(Math.random() * 100);
@@ -69,13 +74,32 @@ async function syncNow(d) {
 
 (async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'arm-sync-'));
-  const srv = spawn(process.execPath, [path.join(ROOT, 'server.js')], {
-    env: Object.assign({}, process.env, { PORT: String(PORT), ARM_DATA_DIR: dataDir }), stdio: ['ignore', 'pipe', 'pipe'] });
+  const env = Object.assign({}, process.env, { PORT: String(PORT), ARM_DATA_DIR: dataDir });
+  const srv = BACKEND === 'php'
+    ? spawn(PHP, [...PHP_INI, '-S', '127.0.0.1:' + PORT, '-t', ROOT], { env, stdio: ['ignore', 'pipe', 'pipe'] })
+    : spawn(process.execPath, [path.join(ROOT, 'server.js')], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   let srvLog = '';
   srv.stdout.on('data', b => { srvLog += b; }); srv.stderr.on('data', b => { srvLog += b; });
   for (let i = 0; i < 50 && !/http:\/\//.test(srvLog); i++) await wait(100);
+  // api.php створює ключ бригади при першому зверненні до API
+  if (BACKEND === 'php') await fetch('http://127.0.0.1:' + PORT + '/api.php/users').catch(() => {});
   const key = JSON.parse(fs.readFileSync(path.join(dataDir, 'config.json'), 'utf8')).brigadeKey;
-  check('сервер бригади запущено (тимчасова тека даних)', !!key);
+  check('сервер бригади запущено (' + (BACKEND === 'php' ? 'api.php + SQLite' : 'server.js') + ', тимчасова тека даних)', !!key);
+  // Пряма робота зі сховищем сервера — імітація того, що сервер «забув» показання
+  // (відновили з бекапу, збій). match: { by, cur }. Повертає кількість.
+  const srvReadings = (match, drop) => {
+    if (BACKEND === 'php') {
+      const code = "$p=new PDO('sqlite:'.getenv('ARM_DB'));$n=0;foreach($p->query('SELECT id,data FROM readings')->fetchAll() as $r){$d=json_decode($r['data'],true);"
+        + "if(($d['by']??'')===getenv('M_BY')&&(string)($d['cur']??'')===getenv('M_CUR')){$n++;if(getenv('M_DROP'))$p->exec('DELETE FROM readings WHERE id='.(int)$r['id']);}}echo $n;";
+      return Number(execFileSync(PHP, [...PHP_INI, '-r', code], { env: Object.assign({}, process.env,
+        { ARM_DB: path.join(dataDir, 'db.sqlite'), M_BY: match.by, M_CUR: String(match.cur), M_DROP: drop ? '1' : '' }) }).toString().trim());
+    }
+    const f = path.join(dataDir, 'db.json'), db = JSON.parse(fs.readFileSync(f, 'utf8'));
+    const hit = (r) => r.by === match.by && String(r.cur) === String(match.cur);
+    const n = db.readings.filter(hit).length;
+    if (drop && n) { db.readings = db.readings.filter(r => !hit(r)); fs.writeFileSync(f, JSON.stringify(db)); }
+    return n;
+  };
 
   const browser = await chromium.launch(EXE ? { executablePath: EXE } : {});
   const A = await device(browser, 'ПК старшого');
@@ -529,6 +553,80 @@ async function syncNow(d) {
     check('оператор: заведений зник із «Не заведено»', notYet === 0, String(notYet));
     check('немає JS-помилок (оператор)', O.errors.length === 0, O.errors.slice(0, 2).join(' | '));
     await O.ctx.close();
+
+    // ---------- 10л. старший бачить версію застосунку на пристрої робітника ----------
+    await syncNow(B); await syncNow(A);
+    const dev = await A.run(a => { const d = (a.state.devices || {})['Робітник Тест'];
+      const u = a.renderVals().userList.find(x => x.name === 'Робітник Тест'); return { ver: d && d.ver, mine: a.constructor.APP_VERSION, txt: u && u.verTxt }; });
+    check('версія застосунку робітника видна старшому', dev.ver === dev.mine && /версія .* ✓/.test(dev.txt || ''), JSON.stringify(dev));
+
+    // ---------- 10м. показання, збережене ПІД ЧАС синхронізації, не губиться ----------
+    // (раніше після відповіді сервера всі польові ставали «надісланими», а звірка
+    // з keys стирала щойно збережене — його на сервері ще не було)
+    const yday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+    await B.page.route('**/sync', async (route) => { await wait(2000); await route.continue(); });
+    await B.run(a => { a.cloudSync(true); });                  // синхронізація «висить» 2 с
+    await wait(300);
+    await B.run(async (a, d) => {
+      const h = a.db.houses.find(q => q.account === 'Т005') || a.db.houses.find(q => q.account && q.meterNo && !/^П/.test(q.account));
+      a.tapMeter(h); await new Promise(r => setTimeout(r, 150));
+      a.setState({ eCur: '345.5', eDate: d }); await new Promise(r => setTimeout(r, 100));
+      a.saveReading();
+    }, yday);
+    await B.run(async (a) => { await a._waitCloudIdle(15000); });
+    await B.page.unroute('**/sync');
+    const raceLocal = await B.run((a, d) => a.db.readings.filter(r => r.date === d && r.cur === 345.5).length, yday);
+    for (let i = 0; i < 2; i++) { await syncNow(B); await syncNow(A); }
+    const raceA = await A.run((a, d) => a.db.readings.filter(r => r.date === d && r.cur === 345.5).length, yday);
+    check('показання, збережене під час синхронізації, лишилось на пристрої', raceLocal === 1, String(raceLocal));
+    check('… і дійшло до сервера та старшого', raceA === 1 && srvReadings({ by: 'Робітник Тест', cur: 345.5 }) === 1, String(raceA));
+    check('черга робітника порожня', await B.run(a => a._pendingCount() === 0), String(await B.run(a => a._pendingCount())));
+
+    // ---------- 10н. сервер «забув» показання (відновили з бекапу) — телефон його повертає ----------
+    const lost = srvReadings({ by: 'Робітник Тест', cur: 345.5 }, true);
+    await syncNow(B);
+    const keptB = await B.run((a, d) => a.db.readings.filter(r => r.date === d && r.cur === 345.5).length, yday);
+    await syncNow(B); await syncNow(A);
+    check('показання прибрано з сервера (імітація відновлення з копії)', lost === 1, String(lost));
+    check('телефон НЕ стер показання, якого немає на сервері', keptB === 1, String(keptB));
+    check('телефон повернув показання на сервер', srvReadings({ by: 'Робітник Тест', cur: 345.5 }) === 1
+      && await A.run((a, d) => a.db.readings.filter(r => r.date === d && r.cur === 345.5).length === 1, yday));
+
+    // ---------- 10о. явне видалення й далі розходиться на всіх ----------
+    await A.run(async (a, d) => { const r = a.db.readings.find(x => x.date === d && x.cur === 345.5); a.deleteReading(r.id); await a._waitCloudIdle(15000); }, yday);
+    for (let i = 0; i < 2; i++) { await syncNow(A); await syncNow(B); }
+    const delB = await B.run((a, d) => a.db.readings.filter(r => r.date === d && r.cur === 345.5).length, yday);
+    check('явне видалення старшим дійшло до робітника й сервера', delB === 0 && srvReadings({ by: 'Робітник Тест', cur: 345.5 }) === 0, String(delB));
+
+    // ---------- 10п. «Стан даних»: показання сервера, пропуски на пристрої, повне довантаження ----------
+    // на пристрої робітника «зникли» 2 показання (без мітки видалення — як після
+    // давнього видалення дубля приладу): сервер їх має, пристрій — ні
+    const gone = await B.run(a => { const f = a.db.readings.filter(r => r.src === 'field' && r.synced && r.date).slice(0, 2);
+      const ids = new Set(f.map(r => r.id)); a.db.readings = a.db.readings.filter(r => !ids.has(r.id)); a._persist();
+      return f.map(r => r.date + '|' + r.cur); });
+    await syncNow(B);
+    const diag1 = await B.run(a => { const v = a.renderVals(); return { miss: a.state.srvBase && a.state.srvBase.missing, rn: a.state.srvBase && a.state.srvBase.rn, txt: v.diagReadTxt, srv: v.diagSrvTxt, n: a.db.readings.length }; });
+    check('«Стан даних»: видно кількість показань на сервері', diag1.rn > 0 && /показань [0-9]+/.test(diag1.srv), diag1.srv);
+    check('«Стан даних»: видно, що 2 показання сервера немає на пристрої', gone.length === 2 && diag1.miss === 2 && /немає 2 показання/.test(diag1.txt), JSON.stringify(diag1));
+    const srvBefore = diag1.rn;
+    await B.run(async (a) => { await a.cloudPullAll(); await a._waitCloudIdle(15000); });
+    await syncNow(B);
+    const diag2 = await B.run((a, g) => { const v = a.renderVals(); return { miss: a.state.srvBase.missing, rn: a.state.srvBase.rn, txt: v.diagReadTxt, back: g.filter(x => a.db.readings.some(r => (r.date + '|' + r.cur) === x)).length, meta: a.state.importMeta }; }, gone);
+    check('довантаження повернуло показання на пристрій', diag2.back === 2 && diag2.miss === 0 && /Усі показання сервера для приладів довідника є/.test(diag2.txt), JSON.stringify(diag2));
+    check('довантаження нічого не видалило на сервері', diag2.rn === srvBefore, srvBefore + ' → ' + diag2.rn);
+
+    // ---------- 10р. показання БЕЗ виду обліку (старі записи на сервері) ----------
+    // Було на справжньому сервері: ключ сервера мав порожній wt, застосунок — «kom»;
+    // телефон вважав показання відсутнім, надсилав повторно — і сервер зберігав копію.
+    const apiSync = (body) => fetch('http://127.0.0.1:' + PORT + (BACKEND === 'php' ? '/api.php/sync' : '/api/sync'),
+      { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Brigade-Key': key }, body: JSON.stringify(body) }).then(r => r.json());
+    await apiSync({ since: 0, by: 'Стара версія', readings: [{ account: 'Т003', date: '2026-07-06', isControl: false, cur: 777, prev: 770, src: 'field', by: 'Стара версія', at: Date.now() }] });
+    const nwBefore = (await apiSync({ since: 0, readings: [] })).keys.length;
+    await syncNow(B); await syncNow(B); await syncNow(B);
+    const nowt = await B.run(a => ({ has: a.db.readings.some(r => r.cur === 777 && r.date === '2026-07-06'), pend: a._pendingCount(), miss: a.state.srvBase.missing }));
+    const nwAfter = (await apiSync({ since: 0, readings: [] })).keys.length;
+    check('показання без виду обліку дійшло на телефон і не вважається відсутнім', nowt.has && nowt.miss === 0 && nowt.pend === 0, JSON.stringify(nowt));
+    check('телефон не надсилає його повторно — на сервері без копії', nwAfter === nwBefore && srvReadings({ by: 'Стара версія', cur: 777 }) === 1, nwBefore + ' → ' + nwAfter);
 
     // ---------- 11. помилок JS немає ----------
     check('немає JS-помилок (старший)', A.errors.length === 0, A.errors.slice(0, 2).join(' | '));

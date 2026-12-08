@@ -33,7 +33,7 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; cha
   '.webmanifest': 'application/manifest+json' };
 
 // ---------- сховище ----------
-function emptyDb(){ return { houses: [], boilers: [], readings: [], assignments: {}, assignmentsAt: {}, contacts: {}, routes: {}, closedAt: 0, periodKey: '', periodAt: 0, purgeBefore: '', purgeAt: 0, deletes: {}, swaps: {}, houseDels: {}, fopMarks: {}, baseSig: '', savedAt: 0, baseAt: 0 }; }
+function emptyDb(){ return { houses: [], boilers: [], readings: [], assignments: {}, assignmentsAt: {}, contacts: {}, routes: {}, closedAt: 0, periodKey: '', periodAt: 0, purgeBefore: '', purgeAt: 0, deletes: {}, swaps: {}, houseDels: {}, fopMarks: {}, devices: {}, baseSig: '', savedAt: 0, baseAt: 0 }; }
 // Розподіл зводиться по КЛЮЧАХ із мітками часу (як contacts/routes), а не цілою
 // мапою — інакше два старших/адміни затирають правки одне одного (розподіл «блимає»).
 // Міграція: наявним призначенням без мітки даємо базову «1» (живуть, але програють
@@ -78,9 +78,17 @@ function mergeStampedMap(target, incoming, fields){
 }
 function mergeContacts(db, incoming){ db.contacts = mergeStampedMap(db.contacts, incoming, ['name', 'phone']); }
 function mergeRoutes(db, incoming){ db.routes = mergeStampedMap(db.routes, incoming, ['mode', 'date', 'time', 'note']); }
+// Файлу ще немає — порожня база. Файл Є, але не читається / пошкоджений —
+// ПОМИЛКА, а не порожня база: інакше наступний же запис затер би всі дані
+// порожнечею (лишився б тільки денний бекап).
 function loadDb(){
-  try { return JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); }
-  catch (e) { return emptyDb(); }
+  let raw;
+  try { raw = fs.readFileSync(DB_FILE, 'utf8'); }
+  catch (e) { if (e && e.code === 'ENOENT') return emptyDb(); throw new Error('не вдалося прочитати базу: ' + e.message); }
+  let db;
+  try { db = JSON.parse(raw); } catch (e) { throw new Error('файл бази пошкоджено (arm-data/db.json) — відновіть із arm-data/backup/'); }
+  if (!db || typeof db !== 'object' || !Array.isArray(db.readings) || !Array.isArray(db.houses)) throw new Error('файл бази має невідомий формат');
+  return db;
 }
 // Щоденна резервна копія db.json (перша зміна за день робить знімок ПОПЕРЕДНЬОГО
 // стану). Захищає історію показань від збою диска чи помилкового POST. Тримаємо
@@ -243,7 +251,42 @@ const norm = s => String(s == null ? '' : s).trim().toLowerCase().replace(/\s+/g
 // № лічильника — ОБОВ'ЯЗКОВА частина ключа: у будинку буває два прилади з
 // ОДНАКОВИМ особовим і типом води; без нього друге показання затирало перше.
 function keyOf(r){ return legacyKeyOf(r) + '|' + norm(r.meterNo); }
-function legacyKeyOf(r){ return norm(r.account) + '|' + (r.date || '') + '|' + (r.wt || '') + '|' + (r.isControl ? 'k' : ''); }
+// старі показання без виду обліку = комерційний (kom), як і в застосунку (інакше
+// застосунок не впізнавав їх, надсилав повторно з «kom», і з'являлась друга копія)
+function legacyKeyOf(r){ return norm(r.account) + '|' + (r.date || '') + '|' + (r.wt || 'kom') + '|' + (r.isControl ? 'k' : ''); }
+// ТОЧНІ КОПІЇ одного показання (та сама адреса й УСІ значення, різняться лише
+// службові поля) — лишаємо першу, решту прибираємо; прибране — у
+// arm-data/backup/dedupe-ДАТА.json. Хоч одне значення різниться — лишаються всі.
+function readingCanon(r){
+  const c = Object.assign({}, r);
+  ['id', 'srvAt', 'synced', 'houseId', 'srvId'].forEach(f => { delete c[f]; });
+  if (!c.wt) c.wt = 'kom';
+  if (c.meterNo === '' || c.meterNo == null) delete c.meterNo;
+  return JSON.stringify(Object.keys(c).sort().reduce((o, k) => { o[k] = c[k]; return o; }, {}));
+}
+function dedupeCopies(db){
+  const cnt = {};
+  db.readings.forEach(r => { const k = keyOf(r); cnt[k] = (cnt[k] || 0) + 1; });
+  const seen = {}, kept = [], gone = [];
+  db.readings.forEach(r => {
+    const k = keyOf(r);
+    if (cnt[k] < 2) { kept.push(r); return; }
+    const c = readingCanon(r);
+    if (!seen[k]) seen[k] = new Set();
+    if (seen[k].has(c)) { gone.push(r); return; }
+    seen[k].add(c); kept.push(r);
+  });
+  if (!gone.length) return 0;
+  // спершу копія прибраного на диск; не вдалося — виняток, база не змінюється
+  const dir = path.join(DATA_DIR, 'backup'); ensureDataDir(); fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'dedupe-' + new Date().toISOString().slice(0, 10) + '.json');
+  let old = []; try { old = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) {}
+  if (!Array.isArray(old)) old = [];
+  old.push({ at: new Date().toISOString(), removed: gone });
+  const tmp = file + '.' + process.pid + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(old)); fs.renameSync(tmp, file);
+  db.readings = kept;
+  return gone.length;
+}
 function mergeReadings(db, incoming){
   const now = Date.now();
   const index = {}, legacyIndex = {};
@@ -440,7 +483,7 @@ async function handleApi(req, res, url){
     ensureAsgStamps(db);
     return sendJson(res, 200, { hasBase: db.houses.length > 0, houses: db.houses, boilers: db.boilers,
       assignments: db.assignments, assignmentsAt: db.assignmentsAt || {}, contacts: db.contacts || {}, routes: db.routes || {}, baseSig: db.baseSig, savedAt: db.savedAt,
-      baseAt: db.baseAt || (db.houses.length ? 1 : 0) });
+      baseAt: db.baseAt || (db.houses.length ? 1 : 0), readingsN: db.readings.length });
   }
   // POST /api/base — старший публікує довідник (показання й розподіл зберігаються)
   if (p === '/api/base' && req.method === 'POST') {
@@ -499,6 +542,7 @@ async function handleApi(req, res, url){
     if (Object.keys(db.deletes).length) {
       db.readings = db.readings.filter(r => { const at = Number(db.deletes[keyOf(r)]) || 0; return !(at && at >= (r.at || r.srvAt || 0)); });
     }
+    dedupeCopies(db);
     // заміни приладів — бригадні; на кожен ключ перемагає новіша мітка
     if (!db.swaps || typeof db.swaps !== 'object') db.swaps = {};
     if (body.swaps && typeof body.swaps === 'object') {
@@ -508,6 +552,9 @@ async function handleApi(req, res, url){
         if (!ex || (Number(inc.at) || 0) > (Number(ex.at) || 0)) db.swaps[k] = inc;
       }
     }
+    // версія застосунку на пристрої кожного користувача — щоб старший бачив, хто ще не оновився
+    if (!db.devices || typeof db.devices !== 'object') db.devices = {};
+    if (body.by) db.devices[String(body.by).slice(0, 80)] = { ver: String(body.appVer || '').slice(0, 40), at: Date.now() };
     // мітки оператора ФОП «заведено в 1С» — на кожен ключ перемагає новіша
     if (!db.fopMarks || typeof db.fopMarks !== 'object') db.fopMarks = {};
     if (body.fopMarks && typeof body.fopMarks === 'object') {
@@ -531,20 +578,28 @@ async function handleApi(req, res, url){
       readings: out, keys: db.readings.map(keyOf), maxSrvAt: maxSrvAt(db), assignments: db.assignments, assignmentsAt: db.assignmentsAt || {}, contacts: db.contacts || {}, routes: db.routes || {}, baseSig: db.baseSig,
       closedAt: db.closedAt || 0, periodKey: db.periodKey || '', periodAt: db.periodAt || 0, swaps: db.swaps || {},
       purgeBefore: db.purgeBefore || '', purgeAt: db.purgeAt || 0, baseAt: db.baseAt || (db.houses.length ? 1 : 0), ...baseStats(db),
-      deletes: db.deletes || {}, houseDels: db.houseDels || {}, fopMarks: db.fopMarks || {}, hasBase: db.houses.length > 0 });
+      deletes: db.deletes || {}, houseDels: db.houseDels || {}, fopMarks: db.fopMarks || {}, devices: db.devices || {}, hasBase: db.houses.length > 0 });
   }
   return sendJson(res, 404, { error: 'невідомий маршрут' });
 }
 
 function serveStatic(req, res, url){
-  let rel = decodeURIComponent(url.pathname);
+  const deny = () => { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('403'); };
+  let rel;
+  // некоректне %-кодування (напр. «/%») — 400, а не виняток, що валив увесь процес
+  try { rel = decodeURIComponent(url.pathname); } catch (e) { res.writeHead(400); return res.end('400'); }
+  if (rel.indexOf('\0') !== -1) return deny();
   if (rel === '/' || rel === '') rel = '/index.html';
-  // тека даних (db.json, users.json, config.json з ключем API, фото з
-  // персональними даними) НЕ віддається напряму — лише через /api
-  if (/^\/+arm-data(\/|$)/.test(rel)) { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('403'); }
-  // захист від виходу за межі теки
+  // захист від виходу за межі теки (роздільник обов'язковий: інакше сусідня
+  // тека «<корінь>-копія» теж пройшла б перевірку startsWith)
   const filePath = path.normalize(path.join(ROOT, rel));
-  if (!filePath.startsWith(ROOT)) { res.writeHead(403); return res.end('403'); }
+  if (filePath !== ROOT && !filePath.startsWith(ROOT + path.sep)) return deny();
+  // тека даних (db.json, users.json, config.json з ключем API, фото з
+  // персональними даними) і службові теки (.git тощо) НЕ віддаються напряму.
+  // Перевіряємо ВЖЕ нормалізований шлях і без урахування регістру та кінцевих
+  // крапок/пробілів: на Windows «/ARM-DATA/», «/arm-data./» чи «\» ведуть у ту саму теку.
+  const segs = path.relative(ROOT, filePath).split(/[\\/]+/).map(x => x.toLowerCase().replace(/[. ]+$/, ''));
+  if (segs.some(x => x === 'arm-data' || x.startsWith('.'))) return deny();
   fs.stat(filePath, (err, st) => {
     if (err || !st.isFile()) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('404'); }
     const ext = path.extname(filePath).toLowerCase();
@@ -554,7 +609,9 @@ function serveStatic(req, res, url){
 }
 
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
+  // Host не беремо з запиту: дивний заголовок робив new URL винятком і валив процес
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); } catch (e) { res.writeHead(400); return res.end('400'); }
   // Застосунок і API живуть на одному походженні — CORS-заголовків свідомо НЕМАЄ
   // (раніше стояло Access-Control-Allow-Origin: *, що дозволяло чужим сайтам
   // звертатись до API з браузера відвідувача).
@@ -563,8 +620,12 @@ const server = http.createServer((req, res) => {
     handleApi(req, res, url).catch(err => sendJson(res, 500, { error: String(err && err.message || err) }));
     return;
   }
-  serveStatic(req, res, url);
+  try { serveStatic(req, res, url); }
+  catch (err) { if (!res.headersSent) res.writeHead(500); res.end('500'); }
 });
+// Остання страховка: одна непередбачена помилка в обробці запиту не повинна
+// зупиняти сервер бригади — пишемо в журнал і працюємо далі.
+process.on('uncaughtException', (err) => { console.error('Помилка (сервер працює далі):', err && err.stack || err); });
 
 // Запускаємось лише коли файл виконано напряму (node server.js). При require
 // (юніт-тести merge-логіки в tests/) сервер не стартує і нічого не пише на диск.
@@ -575,4 +636,4 @@ if (require.main === module) {
     console.log('Ключ бригади: ' + brigadeKey());
   });
 }
-module.exports = { mergeReadings, mergeContacts, mergeRoutes, mergeStampedMap, mergeAssignments, ensureAsgStamps, keyOf, emptyDb, mergePurge, applyPurge, periodOf, mergeHouses, mergeHouseDels, applyHouseDels, dropSwapStale, isSwappedOut };
+module.exports = { mergeReadings, dedupeCopies, mergeContacts, mergeRoutes, mergeStampedMap, mergeAssignments, ensureAsgStamps, keyOf, emptyDb, mergePurge, applyPurge, periodOf, mergeHouses, mergeHouseDels, applyHouseDels, dropSwapStale, isSwappedOut };

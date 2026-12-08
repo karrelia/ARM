@@ -26,9 +26,15 @@
 // (раніше стояло Access-Control-Allow-Origin: *, що дозволяло чужим сайтам
 // звертатись до API з браузера будь-якого відвідувача).
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') { http_response_code(204); exit; }
+// Попередження PHP не повинні потрапляти у відповідь: вони ламають JSON і статус
+// (headers already sent). Помилки йдуть у журнал сервера, клієнту — лише JSON.
+@ini_set('display_errors', '0');
+@ini_set('log_errors', '1');
 
-$DATA_DIR   = __DIR__ . '/arm-data';
-$DB_FILE    = $DATA_DIR . '/db.json';
+// ARM_DATA_DIR — інша тека даних (тести синхронізації піднімають сервер на тимчасовій)
+$DATA_DIR   = getenv('ARM_DATA_DIR') ? rtrim(getenv('ARM_DATA_DIR'), '/\\') : __DIR__ . '/arm-data';
+$DB_FILE    = $DATA_DIR . '/db.json';     // старе сховище (і формат резервних копій)
+$DB_SQLITE  = $DATA_DIR . '/db.sqlite';   // основне сховище, якщо є pdo_sqlite
 $USERS_FILE = $DATA_DIR . '/users.json';
 $PHOTOS_DIR = $DATA_DIR . '/photos';   // фото винесені з db.json в окремі файли
 
@@ -54,9 +60,17 @@ function send_json($code, $obj) {
 }
 function read_body() {
     $raw = file_get_contents('php://input');
-    if ($raw === '' || $raw === false) return array();
+    $len = (int)($_SERVER['CONTENT_LENGTH'] ?? 0);
+    if ($raw === '' || $raw === false) {
+        // Тіло ОГОЛОШЕНЕ, але порожнє — PHP відкинув його (більше за post_max_size).
+        // Раніше це мовчки ставало «порожньою синхронізацією» з відповіддю 200, і
+        // телефон вважав свої показання надісланими. Тепер — явна помилка.
+        if ($len > 0) send_json(413, array('error' => 'запит завеликий для сервера (post_max_size у php.ini) — дані лишились на пристрої'));
+        return array();
+    }
     $j = json_decode($raw, true);
-    return is_array($j) ? $j : array();
+    if (!is_array($j)) send_json(400, array('error' => 'некоректний JSON (запит обрізано?) — дані лишились на пристрої'));
+    return $j;
 }
 
 // ---------- сховище ----------
@@ -64,7 +78,7 @@ function empty_db() {
     return array('houses' => array(), 'boilers' => array(), 'readings' => array(),
                  'assignments' => new stdClass(), 'assignmentsAt' => new stdClass(), 'contacts' => new stdClass(), 'routes' => new stdClass(),
                  'closedAt' => 0, 'periodKey' => '', 'periodAt' => 0, 'purgeBefore' => '', 'purgeAt' => 0, 'baseAt' => 0, 'houseDels' => new stdClass(),
-                 'deletes' => new stdClass(), 'swaps' => new stdClass(), 'fopMarks' => new stdClass(), 'baseSig' => '', 'savedAt' => 0);
+                 'deletes' => new stdClass(), 'swaps' => new stdClass(), 'fopMarks' => new stdClass(), 'devices' => new stdClass(), 'baseSig' => '', 'savedAt' => 0);
 }
 // Розподіл зводиться по КЛЮЧАХ із мітками часу (як contacts/routes), а не цілою
 // мапою — інакше два старших/адміни затирають правки одне одного (розподіл «блимає»).
@@ -138,12 +152,17 @@ function key_ok() {
     $got = $_SERVER['HTTP_X_BRIGADE_KEY'] ?? '';
     return hash_equals(brigade_key(), (string)$got);
 }
-function load_db() {
+// Сховище db.json. Файлу ще немає — порожня база. Файл Є, але не читається чи
+// пошкоджений — ВИНЯТОК, а не порожня база: інакше наступний запис затер би
+// всі дані порожнечею.
+function load_db_json() {
     global $DB_FILE;
+    if (!is_file($DB_FILE)) return empty_db();
     $s = @file_get_contents($DB_FILE);
-    if ($s === false) return empty_db();
+    if ($s === false) throw new RuntimeException('не вдалося прочитати arm-data/db.json');
     $j = json_decode($s, true);
-    if (!is_array($j)) return empty_db();
+    if (!is_array($j) || !isset($j['readings']) || !is_array($j['readings']))
+        throw new RuntimeException('файл бази arm-data/db.json пошкоджено — відновіть із arm-data/backup/');
     // гарантуємо наявність ключів
     $d = empty_db();
     foreach (array('houses','boilers','readings','baseSig','savedAt') as $k)
@@ -164,6 +183,7 @@ function load_db() {
     if (isset($j['deletes'])) $d['deletes'] = $j['deletes'];
     if (isset($j['swaps'])) $d['swaps'] = $j['swaps'];
     if (isset($j['fopMarks'])) $d['fopMarks'] = $j['fopMarks'];
+    if (isset($j['devices'])) $d['devices'] = $j['devices'];
     return $d;
 }
 // Спільні мапи бригади «будинок → запис із міткою часу»: contacts (контактна
@@ -191,29 +211,251 @@ function merge_contacts(&$db, $incoming) {
 function merge_routes(&$db, $incoming) {
     $db['routes'] = merge_stamped_map($db['routes'] ?? array(), $incoming, array('mode', 'date', 'time', 'note'));
 }
-// Щоденна резервна копія db.json (знімок попереднього стану при першій зміні
-// за день; тримаємо 30 днів) — захист історії показань від збою чи помилки.
-function backup_db() {
-    global $DATA_DIR, $DB_FILE;
-    if (!is_file($DB_FILE)) return;
+// =====================================================================
+// СХОВИЩЕ БАЗИ. Основне — SQLite (arm-data/db.sqlite), якщо в PHP є pdo_sqlite;
+// інакше — як і раніше, db.json. Логіка злиття (merge_*) однакова для обох:
+// вона працює з масивом $db у пам'яті, а сховище лише читає й записує його.
+//
+// Чому SQLite: кожен запис — ТРАНЗАКЦІЯ. Або зберігається весь пакет, або
+// нічого (збій, повний диск, помилка — база лишається як була, телефон
+// отримує помилку й тримає дані в черзі). Пишуться лише ЗМІНЕНІ рядки, а не
+// весь файл щоразу. Одночасні синхронізації SQLite шикує в чергу сам.
+//
+// ЗАХИСТ ВІД ВТРАТИ ДАНИХ:
+//  • перехід з db.json — автоматичний, при першому запиті; db.json не
+//    видаляється, а перейменовується (db.json.imported-ДАТА) і лишається копією;
+//  • щоденна резервна копія у форматі db.json (arm-data/backup/), 30 днів;
+//  • будь-яка помилка читання/запису — відмова з помилкою, а НЕ порожня база.
+//
+// Відновлення з копії: зупинити запис (або просто перейменувати db.sqlite,
+// db.sqlite-wal, db.sqlite-shm), покласти потрібну копію як arm-data/db.json —
+// наступний запит імпортує її в нову db.sqlite. Телефони самі повернуть на
+// сервер показання, яких у копії бракує.
+// =====================================================================
+function store_kind() {
+    static $kind = null;
+    global $DB_SQLITE;
+    if ($kind !== null) return $kind;
+    if (class_exists('PDO') && in_array('sqlite', PDO::getAvailableDrivers(), true)) return $kind = 'sqlite';
+    // база ВЖЕ в SQLite, а розширення зникло (оновили PHP) — не відкочуємось
+    // мовчки на старий db.json: це був би «відкат у минуле»
+    if (is_file($DB_SQLITE))
+        throw new RuntimeException('база в arm-data/db.sqlite, але в PHP немає pdo_sqlite. Встановіть: sudo apt install php-sqlite3 && sudo systemctl restart apache2');
+    return $kind = 'json';
+}
+function load_db() { return store_kind() === 'sqlite' ? load_db_sql() : load_db_json(); }
+// Запис — лише під lock_db() (усі маршрути, що пишуть, беруть його ПЕРЕД load_db):
+// читання, злиття й запис ідуть як одне ціле, паралельний запит чекає.
+function save_db($db) { if (store_kind() === 'sqlite') save_db_sql($db); else save_db_json($db); }
+$LOCK_FH = null;
+function lock_db() {
+    global $LOCK_FH, $DATA_DIR;
+    if (store_kind() === 'sqlite') { sql_begin(); return; }
+    if ($LOCK_FH) return;
+    ensure_data_dir();
+    $LOCK_FH = @fopen($DATA_DIR . '/db.lock', 'c');
+    if (!$LOCK_FH || !@flock($LOCK_FH, LOCK_EX)) throw new RuntimeException('не вдалося заблокувати базу для запису (права на arm-data?)');
+}
+// службове поле з номером рядка SQLite — живе лише в пам'яті, назовні не йде
+function strip_rows($list) {
+    if (!is_array($list)) return $list;
+    foreach ($list as $i => $x) if (is_array($x) && array_key_exists('__row', $x)) { unset($x['__row']); $list[$i] = $x; }
+    return array_values($list);
+}
+// обрізати рядок до $n СИМВОЛІВ (не байтів) — без розрізаної літери; працює й без mbstring
+function utf8_cut($s, $n) { return preg_match('/^.{0,' . (int)$n . '}/us', (string)$s, $m) ? $m[0] : ''; }
+function enc_json($v) {
+    return json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+}
+// запис файлу «все або нічого»: тимчасовий файл, перевірка, перейменування
+function write_file_atomic($file, $data) {
+    $tmp = $file . '.' . getmypid() . '-' . mt_rand(1000, 999999) . '.tmp';
+    $n = @file_put_contents($tmp, $data, LOCK_EX);
+    if ($n === false || $n !== strlen($data)) { @unlink($tmp); throw new RuntimeException('не вдалося записати ' . basename($file) . ' (диск повний або немає прав)'); }
+    if (!@rename($tmp, $file)) { @unlink($tmp); throw new RuntimeException('не вдалося замінити ' . basename($file)); }
+}
+function backup_dir() {
+    global $DATA_DIR;
     $dir = $DATA_DIR . '/backup';
     ensure_data_dir();
     if (!is_dir($dir)) @mkdir($dir, 0775, true);
-    $file = $dir . '/db-' . gmdate('Y-m-d') . '.json';
-    if (is_file($file)) return;
-    @copy($DB_FILE, $file);
+    return $dir;
+}
+function backup_prune($dir) {
     $keep = time() - 30 * 24 * 3600;
     foreach (glob($dir . '/db-*.json') ?: array() as $f) {
         if (preg_match('#/db-(\d{4}-\d{2}-\d{2})\.json$#', $f, $m) && strtotime($m[1]) < $keep) @unlink($f);
     }
 }
-function save_db($db) {
-    global $DATA_DIR, $DB_FILE;
+
+// ---------- db.json (запасне сховище, коли немає pdo_sqlite) ----------
+// Щоденна резервна копія (знімок попереднього стану при першій зміні за день).
+function backup_db() {
+    global $DB_FILE;
+    if (!is_file($DB_FILE)) return;
+    $dir = backup_dir();
+    $file = $dir . '/db-' . gmdate('Y-m-d') . '.json';
+    if (is_file($file)) return;
+    @copy($DB_FILE, $file);
+    backup_prune($dir);
+}
+function save_db_json($db) {
+    global $LOCK_FH, $DB_FILE;
+    if (!$LOCK_FH) throw new RuntimeException('запис бази без блокування');
     ensure_data_dir();
     backup_db();
-    $tmp = $DB_FILE . '.tmp';
-    file_put_contents($tmp, json_encode($db, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
-    @rename($tmp, $DB_FILE);
+    write_file_atomic($DB_FILE, enc_json(array_merge($db, array('houses' => strip_rows($db['houses']), 'readings' => strip_rows($db['readings'])))));
+}
+
+// ---------- SQLite ----------
+$PDO = null; $SQL_TX = false; $SQL_ORIG = null;
+function pdo() {
+    global $PDO, $DB_SQLITE;
+    if ($PDO) return $PDO;
+    ensure_data_dir();
+    $PDO = new PDO('sqlite:' . $DB_SQLITE, null, null, array(PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_TIMEOUT => 60));
+    $PDO->exec('PRAGMA busy_timeout = 60000');   // паралельний запис чекає, а не падає
+    $PDO->exec('PRAGMA journal_mode = WAL');     // читання не блокують запис
+    $PDO->exec('PRAGMA synchronous = FULL');     // підтверджене — справді на диску
+    $PDO->exec('CREATE TABLE IF NOT EXISTS kv (name TEXT PRIMARY KEY, val TEXT NOT NULL)');
+    $PDO->exec('CREATE TABLE IF NOT EXISTS houses (id INTEGER PRIMARY KEY AUTOINCREMENT, pos INTEGER NOT NULL, data TEXT NOT NULL)');
+    $PDO->exec('CREATE TABLE IF NOT EXISTS readings (id INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL)');
+    sql_init_store();
+    return $PDO;
+}
+function sql_begin() {
+    global $SQL_TX;
+    if ($SQL_TX) return;
+    pdo()->exec('BEGIN IMMEDIATE');              // одразу право на запис — інші чекають
+    $SQL_TX = true;
+}
+function sql_commit() { global $SQL_TX; if ($SQL_TX) { pdo()->exec('COMMIT'); $SQL_TX = false; } }
+function sql_rollback() { global $SQL_TX, $PDO; if ($SQL_TX && $PDO) { try { $PDO->exec('ROLLBACK'); } catch (Exception $e) {} } $SQL_TX = false; }
+// Перший запуск на SQLite: якщо база порожня, а поруч лежить db.json — переносимо
+// його ОДНІЄЮ транзакцією. Позначка __store не дає імпортувати вдруге поверх даних.
+function sql_init_store() {
+    global $PDO, $DB_FILE, $SQL_TX, $SQL_ORIG;
+    if ($PDO->query("SELECT 1 FROM kv WHERE name = '__store'")->fetchColumn()) return;
+    $PDO->exec('BEGIN IMMEDIATE'); $SQL_TX = true;
+    try {
+        if (!$PDO->query("SELECT 1 FROM kv WHERE name = '__store'")->fetchColumn()) {
+            $empty = !$PDO->query('SELECT 1 FROM readings LIMIT 1')->fetchColumn() && !$PDO->query('SELECT 1 FROM houses LIMIT 1')->fetchColumn()
+                && !$PDO->query('SELECT 1 FROM kv LIMIT 1')->fetchColumn();
+            $from = '';
+            if ($empty && is_file($DB_FILE)) {
+                $db = load_db_json();                       // пошкоджений db.json — виняток, нічого не пишемо
+                $SQL_ORIG = array('kv' => array(), 'houses' => array(), 'readings' => array());
+                sql_write($db);
+                $from = 'db.json';
+            }
+            $PDO->prepare("INSERT INTO kv(name, val) VALUES('__store', ?)")->execute(array(enc_json(array('from' => $from, 'at' => time(),
+                'houses' => (int)$PDO->query('SELECT COUNT(*) FROM houses')->fetchColumn(), 'readings' => (int)$PDO->query('SELECT COUNT(*) FROM readings')->fetchColumn()))));
+            // перевірка перенесеного: кількість рядків мусить збігтися з файлом
+            if ($from) {
+                $nh = (int)$PDO->query('SELECT COUNT(*) FROM houses')->fetchColumn();
+                $nr = (int)$PDO->query('SELECT COUNT(*) FROM readings')->fetchColumn();
+                if ($nh !== count($db['houses']) || $nr !== count($db['readings'])) throw new RuntimeException('перенесення db.json → SQLite не зійшлося, скасовано');
+            }
+        }
+        $PDO->exec('COMMIT'); $SQL_TX = false; $SQL_ORIG = null;
+    } catch (Exception $e) { sql_rollback(); $SQL_ORIG = null; throw $e; }
+    // db.json НЕ видаляємо: лишається копією, а нове ім'я не дасть імпортувати вдруге
+    if (!empty($from)) @rename($DB_FILE, $DB_FILE . '.imported-' . gmdate('Ymd-His'));
+}
+// Читання. $SQL_ORIG — знімок прочитаного (рядок → JSON): при записі порівнюємо
+// й пишемо лише змінене; з нього ж — щоденна копія стану ДО змін.
+function load_db_sql() {
+    global $SQL_TX, $SQL_ORIG;
+    $pdo = pdo();
+    $own = !$SQL_TX;
+    if ($own) $pdo->exec('BEGIN');                 // узгоджений знімок усіх таблиць
+    try {
+        $d = empty_db();
+        $orig = array('kv' => array(), 'houses' => array(), 'readings' => array());
+        foreach ($pdo->query('SELECT name, val FROM kv') as $row) {
+            if (strpos($row['name'], '__') === 0) continue;
+            $v = json_decode($row['val'], true);
+            if ($v === null && $row['val'] !== 'null') throw new RuntimeException('пошкоджено запис бази «' . $row['name'] . '»');
+            $d[$row['name']] = $v; $orig['kv'][$row['name']] = $row['val'];
+        }
+        $d['houses'] = array();
+        foreach ($pdo->query('SELECT id, pos, data FROM houses ORDER BY pos, id') as $row) {
+            $h = json_decode($row['data'], true);
+            if (!is_array($h)) throw new RuntimeException('пошкоджено прилад #' . $row['id']);
+            $h['__row'] = (int)$row['id']; $d['houses'][] = $h;
+            $orig['houses'][(int)$row['id']] = array($row['data'], (int)$row['pos']);
+        }
+        $d['readings'] = array();
+        foreach ($pdo->query('SELECT id, data FROM readings ORDER BY id') as $row) {
+            $r = json_decode($row['data'], true);
+            if (!is_array($r)) throw new RuntimeException('пошкоджено показання #' . $row['id']);
+            $r['__row'] = (int)$row['id']; $d['readings'][] = $r;
+            $orig['readings'][(int)$row['id']] = array($row['data'], 0);
+        }
+        if ($own) $pdo->exec('COMMIT');
+    } catch (Exception $e) { if ($own) { try { $pdo->exec('ROLLBACK'); } catch (Exception $e2) {} } throw $e; }
+    $SQL_ORIG = $orig;
+    return $d;
+}
+function save_db_sql($db) {
+    global $SQL_TX, $SQL_ORIG;
+    if (!$SQL_TX || $SQL_ORIG === null) throw new RuntimeException('запис бази без блокування');
+    try {
+        sql_backup_daily();
+        sql_write($db);
+        sql_commit();
+    } catch (Exception $e) { sql_rollback(); throw $e; }
+    $SQL_ORIG = null;
+}
+// запис різниці між $SQL_ORIG і $db (у вже відкритій транзакції)
+function sql_write($db) {
+    global $SQL_ORIG;
+    $pdo = pdo();
+    $up = $pdo->prepare('INSERT INTO kv(name, val) VALUES(?, ?) ON CONFLICT(name) DO UPDATE SET val = excluded.val');
+    foreach ($db as $k => $v) {
+        if ($k === 'houses' || $k === 'readings' || strpos((string)$k, '__') === 0) continue;
+        $j = enc_json($v);
+        if (!isset($SQL_ORIG['kv'][$k]) || $SQL_ORIG['kv'][$k] !== $j) $up->execute(array((string)$k, $j));
+    }
+    sql_write_rows('houses', $db['houses'] ?? array(), $SQL_ORIG['houses'], true);
+    sql_write_rows('readings', $db['readings'] ?? array(), $SQL_ORIG['readings'], false);
+}
+function sql_write_rows($table, $items, $orig, $withPos) {
+    $pdo = pdo();
+    $ins = $pdo->prepare($withPos ? 'INSERT INTO houses(pos, data) VALUES(?, ?)' : 'INSERT INTO readings(data) VALUES(?)');
+    $upd = $pdo->prepare($withPos ? 'UPDATE houses SET pos = ?, data = ? WHERE id = ?' : 'UPDATE readings SET data = ? WHERE id = ?');
+    $del = $pdo->prepare('DELETE FROM ' . $table . ' WHERE id = ?');
+    $seen = array(); $pos = 0;
+    foreach ((is_array($items) ? $items : array()) as $it) {
+        $row = (is_array($it) && isset($it['__row'])) ? (int)$it['__row'] : 0;
+        if (is_array($it)) unset($it['__row']);
+        $j = enc_json($it);
+        if ($row && isset($orig[$row]) && !isset($seen[$row])) {
+            $seen[$row] = true;
+            if ($orig[$row][0] !== $j || ($withPos && $orig[$row][1] !== $pos))
+                $upd->execute($withPos ? array($pos, $j, $row) : array($j, $row));
+        } else {
+            $ins->execute($withPos ? array($pos, $j) : array($j));
+        }
+        $pos++;
+    }
+    foreach ($orig as $row => $_) if (!isset($seen[$row])) $del->execute(array($row));
+}
+// щоденна копія стану ДО першої зміни дня — у форматі db.json (її можна і
+// прочитати, і відновити, поклавши як arm-data/db.json)
+function sql_backup_daily() {
+    global $SQL_ORIG;
+    $dir = backup_dir();
+    $file = $dir . '/db-' . gmdate('Y-m-d') . '.json';
+    if (is_file($file) || empty($SQL_ORIG)) return;
+    $parts = array();
+    foreach ($SQL_ORIG['kv'] as $k => $v) $parts[] = enc_json((string)$k) . ':' . $v;
+    $hs = array(); foreach ($SQL_ORIG['houses'] as $x) $hs[] = $x[0];
+    $rs = array(); foreach ($SQL_ORIG['readings'] as $x) $rs[] = $x[0];
+    $parts[] = '"houses":[' . implode(',', $hs) . ']';
+    $parts[] = '"readings":[' . implode(',', $rs) . ']';
+    write_file_atomic($file, '{' . implode(',', $parts) . '}');
+    backup_prune($dir);
 }
 function load_users() {
     global $USERS_FILE;
@@ -225,10 +467,9 @@ function load_users() {
 function save_users($users) {
     global $DATA_DIR, $USERS_FILE;
     ensure_data_dir();
-    $tmp = $USERS_FILE . '.tmp';
-    file_put_contents($tmp, json_encode(array('version' => 1, 'users' => $users),
-        JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT), LOCK_EX);
-    @rename($tmp, $USERS_FILE);
+    // «все або нічого»: при збої (диск, права) — помилка 500, старий список цілий
+    write_file_atomic($USERS_FILE, json_encode(array('version' => 1, 'users' => $users),
+        JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
 }
 
 // ---------- фото: винесення data:URL у файли (щоб db.json не роздувався) ----------
@@ -305,7 +546,43 @@ function key_of($r) {
 }
 function legacy_key_of($r) {
     $ctrl = !empty($r['isControl']) ? 'k' : '';
-    return norm_s($r['account'] ?? '') . '|' . ($r['date'] ?? '') . '|' . ($r['wt'] ?? '') . '|' . $ctrl;
+    // старі показання без виду обліку = комерційний (kom), як і в застосунку.
+    // Раніше тут був порожній рядок: застосунок не впізнавав такі показання,
+    // надсилав їх повторно з «kom», і сервер зберігав другу копію.
+    $wt = (string)($r['wt'] ?? ''); if ($wt === '') $wt = 'kom';
+    return norm_s($r['account'] ?? '') . '|' . ($r['date'] ?? '') . '|' . $wt . '|' . $ctrl;
+}
+// ТОЧНІ КОПІЇ одного показання (та сама адреса й УСІ значення; різняться лише
+// службові поля) — лишаємо першу, решту прибираємо, а прибране зберігаємо в
+// arm-data/backup/dedupe-ДАТА.json. Якщо хоч одне значення різниться —
+// лишаються ВСІ записи: нічого не губимо.
+function reading_canon($r) {
+    foreach (array('id', 'srvAt', 'synced', '__row', 'houseId', 'srvId') as $f) unset($r[$f]);
+    if ((string)($r['wt'] ?? '') === '') $r['wt'] = 'kom';
+    if (array_key_exists('meterNo', $r) && (string)$r['meterNo'] === '') unset($r['meterNo']);
+    ksort($r);
+    return enc_json($r);
+}
+function dedupe_copies(&$db) {
+    $cnt = array();
+    foreach ($db['readings'] as $r) { $k = key_of($r); $cnt[$k] = ($cnt[$k] ?? 0) + 1; }
+    $seen = array(); $kept = array(); $gone = array();
+    foreach ($db['readings'] as $r) {
+        $k = key_of($r);
+        if ($cnt[$k] < 2) { $kept[] = $r; continue; }
+        $c = reading_canon($r);
+        if (isset($seen[$k][$c])) { unset($r['__row']); $gone[] = $r; continue; }
+        $seen[$k][$c] = true; $kept[] = $r;
+    }
+    if (!$gone) return 0;
+    // спершу — копія прибраного на диск; не вдалося — виняток, база не змінюється
+    $file = backup_dir() . '/dedupe-' . gmdate('Y-m-d') . '.json';
+    $old = is_file($file) ? json_decode((string)@file_get_contents($file), true) : array();
+    if (!is_array($old)) $old = array();
+    $old[] = array('at' => gmdate('c'), 'removed' => $gone);
+    write_file_atomic($file, enc_json($old));
+    $db['readings'] = $kept;
+    return count($gone);
 }
 function merge_readings(&$db, $incoming) {
     $now = round(microtime(true) * 1000); // мс, як Date.now()
@@ -316,7 +593,7 @@ function merge_readings(&$db, $incoming) {
     foreach (($incoming ?: array()) as $inc) {
         if (!is_array($inc) || empty($inc['account'])) { $skipped++; continue; }
         $rec = $inc;
-        unset($rec['houseId']); unset($rec['srvAt']);
+        unset($rec['houseId']); unset($rec['srvAt']); unset($rec['__row']);
         $rec['synced'] = true;
         externalize_photos($rec);   // base64 → файли, у db.json лише посилання
         $k = key_of($rec);
@@ -404,6 +681,7 @@ function merge_houses(&$db, $incoming) {
     $dels = is_array($db['houseDels'] ?? null) ? $db['houseDels'] : array();
     foreach (($incoming ?: array()) as $inc) {
         if (!is_array($inc)) continue;
+        unset($inc['__row']);
         $dAt = (float)($dels[house_del_key($inc)] ?? 0);
         if ($dAt && $dAt >= (float)($inc['upAt'] ?? 0)) continue;   // прилад видалили — не повертаємо
         $k = house_key($inc);
@@ -423,7 +701,7 @@ function merge_houses(&$db, $incoming) {
         if ($i === null && is_swapped_out($db['houses'], $inc, -1)) continue;
         if ($i !== null) {
             $ex = $db['houses'][$i];
-            if ((float)($inc['upAt'] ?? 0) >= (float)($ex['upAt'] ?? 0)) { $inc['id'] = $ex['id'] ?? $inc['id']; $db['houses'][$i] = $inc; $byKey[house_key($inc)] = $i; }
+            if ((float)($inc['upAt'] ?? 0) >= (float)($ex['upAt'] ?? 0)) { $inc['id'] = $ex['id'] ?? $inc['id']; if (isset($ex['__row'])) $inc['__row'] = $ex['__row']; $db['houses'][$i] = $inc; $byKey[house_key($inc)] = $i; }
         } else {
             if (isset($byId[(string)($inc['id'] ?? '')])) { $maxId++; $inc['id'] = $maxId; } else { $maxId = max($maxId, (int)($inc['id'] ?? 0)); }
             $db['houses'][] = $inc; $byKey[$k] = count($db['houses']) - 1; $byId[(string)$inc['id']] = true;
@@ -462,7 +740,16 @@ $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
 // GET /ping — перевірка наявності сервера (єдиний маршрут без ключа; фото —
 // окремо: їх sha1-адреса сама є секретом-перепусткою)
-if ($path === 'ping' && $method === 'GET') send_json(200, array('ok' => true, 'ts' => round(microtime(true) * 1000)));
+if ($path === 'ping' && $method === 'GET') {
+    $st = 'json'; try { $st = store_kind(); } catch (Exception $e) { $st = 'error'; }
+    send_json(200, array('ok' => true, 'ts' => round(microtime(true) * 1000), 'store' => $st));
+}
+// Будь-яка помилка (диск, пошкоджені дані, SQLite) — відповідь 500 з поясненням
+// і ВІДКАТ транзакції: база лишається як була, телефон тримає дані в черзі.
+set_exception_handler(function ($e) {
+    sql_rollback();
+    send_json(500, array('error' => 'помилка сервера: ' . $e->getMessage() . ' — дані лишились на пристрої'));
+});
 if (!key_ok() && !(strpos($path, 'photo/') === 0 && $method === 'GET'))
     send_json(403, array('error' => 'потрібен ключ бригади', 'needKey' => true));
 
@@ -470,6 +757,7 @@ if (!key_ok() && !(strpos($path, 'photo/') === 0 && $method === 'GET'))
 if ($path === 'users' && $method === 'GET') send_json(200, array('users' => load_users()));
 // POST /users — оновити список; захист від випадкового стирання непорожнього
 if ($path === 'users' && $method === 'POST') {
+    lock_db();
     $body = read_body();
     $incoming = (isset($body['users']) && is_array($body['users'])) ? $body['users'] : null;
     if ($incoming === null) send_json(400, array('error' => 'очікується { users: [...] }'));
@@ -483,16 +771,18 @@ if ($path === 'users' && $method === 'POST') {
 if ($path === 'base' && $method === 'GET') {
     $db = load_db();
     ensure_asg_stamps($db);
-    send_json(200, array('hasBase' => count($db['houses']) > 0, 'houses' => $db['houses'],
+    send_json(200, array('hasBase' => count($db['houses']) > 0, 'houses' => strip_rows($db['houses']),
         'boilers' => $db['boilers'], 'assignments' => assign_out($db['assignments']), 'assignmentsAt' => assign_out($db['assignmentsAt'] ?? array()),
         'contacts' => assign_out($db['contacts'] ?? array()),
         'routes' => assign_out($db['routes'] ?? array()),
-        'baseSig' => $db['baseSig'], 'savedAt' => $db['savedAt'], 'baseAt' => (float)(($db['baseAt'] ?? 0) ?: (count($db['houses']) ? 1 : 0))));
+        'baseSig' => $db['baseSig'], 'savedAt' => $db['savedAt'], 'baseAt' => (float)(($db['baseAt'] ?? 0) ?: (count($db['houses']) ? 1 : 0)),
+        'readingsN' => count($db['readings'])));
 }
 // POST /base — старший публікує довідник (показання й розподіл зберігаються)
 if ($path === 'base' && $method === 'POST') {
     $body = read_body();
     if (empty($body['houses'])) send_json(400, array('error' => 'порожня база'));
+    lock_db();
     $db = load_db();
     // mode 'merge' — автопублікація (прилад за приладом); інакше — повна заміна, як раніше
     if (($body['mode'] ?? '') === 'merge') {
@@ -501,7 +791,7 @@ if ($path === 'base' && $method === 'POST') {
         foreach (($body['boilers'] ?? array()) as $b) if ($b !== '' && !in_array($b, $db['boilers'], true)) $db['boilers'][] = $b;
         if (!empty($body['baseSig'])) $db['baseSig'] = $body['baseSig'];
     } else {
-        $db['houses']  = $body['houses'];
+        $db['houses']  = strip_rows($body['houses']);
         $db['boilers'] = $body['boilers'] ?? array();
         $db['baseSig'] = $body['baseSig'] ?? '';
     }
@@ -530,6 +820,7 @@ if ($path === 'base' && $method === 'POST') {
 // POST /sync — push черги + опційно розподіл; повертає ЛИШЕ показання новіші за since
 if ($path === 'sync' && $method === 'POST') {
     $body = read_body();
+    lock_db();
     $db = load_db();
     $warnBase = !empty($body['baseSig']) && !empty($db['baseSig']) && $body['baseSig'] !== $db['baseSig'];
     $stats = merge_readings($db, $body['readings'] ?? array());
@@ -556,6 +847,7 @@ if ($path === 'sync' && $method === 'POST') {
         foreach ($db['readings'] as $r) { $at = (float)($db['deletes'][key_of($r)] ?? 0); if (!($at && $at >= (float)($r['at'] ?? ($r['srvAt'] ?? 0)))) $kept[] = $r; }
         $db['readings'] = array_values($kept);
     }
+    dedupe_copies($db);
     // заміни приладів — бригадні; на кожен ключ перемагає новіша мітка
     if (!isset($db['swaps']) || !is_array($db['swaps'])) $db['swaps'] = array();
     if (isset($body['swaps']) && is_array($body['swaps'])) {
@@ -565,6 +857,10 @@ if ($path === 'sync' && $method === 'POST') {
             if ((float)($inc['at'] ?? 0) > $exAt) $db['swaps'][$k] = $inc;
         }
     }
+    // версія застосунку на пристрої кожного користувача — щоб старший бачив, хто ще не оновився
+    if (!isset($db['devices']) || !is_array($db['devices'])) $db['devices'] = array();
+    if (!empty($body['by']) && is_string($body['by']))
+        $db['devices'][utf8_cut($body['by'], 80)] = array('ver' => is_string($body['appVer'] ?? null) ? utf8_cut($body['appVer'], 40) : '', 'at' => (int)round(microtime(true) * 1000));
     // мітки оператора ФОП «заведено в 1С» — на кожен ключ перемагає новіша
     if (!isset($db['fopMarks']) || !is_array($db['fopMarks'])) $db['fopMarks'] = array();
     if (isset($body['fopMarks']) && is_array($body['fopMarks'])) {
@@ -594,7 +890,7 @@ if ($path === 'sync' && $method === 'POST') {
     $keys = array();
     foreach ($db['readings'] as $r) $keys[] = key_of($r);
     send_json(200, array('ok' => true, 'warnBase' => (bool)$warnBase, 'stats' => $stats,
-        'readings' => $out, 'keys' => $keys, 'maxSrvAt' => max_srv_at($db), 'assignments' => assign_out($db['assignments']), 'assignmentsAt' => assign_out($db['assignmentsAt'] ?? array()),
+        'readings' => strip_rows($out), 'keys' => $keys, 'maxSrvAt' => max_srv_at($db), 'assignments' => assign_out($db['assignments']), 'assignmentsAt' => assign_out($db['assignmentsAt'] ?? array()),
         'contacts' => assign_out($db['contacts'] ?? array()),
         'routes' => assign_out($db['routes'] ?? array()),
         'closedAt' => (float)($db['closedAt'] ?? 0),
@@ -604,6 +900,7 @@ if ($path === 'sync' && $method === 'POST') {
         'baseN' => count($db['houses']), 'baseActs' => base_acts($db),
         'swaps' => assign_out($db['swaps'] ?? array()),
         'fopMarks' => assign_out($db['fopMarks'] ?? array()),
+        'devices' => assign_out($db['devices'] ?? array()),
         'deletes' => assign_out($db['deletes'] ?? array()),
         'houseDels' => assign_out($db['houseDels'] ?? array()),
         'baseSig' => $db['baseSig'], 'hasBase' => count($db['houses']) > 0));

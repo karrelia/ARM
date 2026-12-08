@@ -1939,6 +1939,7 @@ window.addEventListener('appinstalled', function () {
                 <div style="flex:1;min-width:0">
                   <div style="font-size:var(--t135);font-weight:700;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{ u.name }}</div>
                   <span style="display:inline-block;font-size:var(--t105);font-weight:700;color:{{ u.roleFg }};background:{{ u.roleBg }};border-radius:7px;padding:2px 8px;margin-top:3px">{{ u.roleTxt }}</span>
+                  <div class="tnum" style="font-size:var(--t100);font-weight:700;color:{{ u.verFg }};margin-top:4px">{{ u.verTxt }}</div>
                 </div>
                 <button onClick="{{ u.startReset }}" title="Скинути PIN" style="width:38px;height:38px;flex-shrink:0;border-radius:11px;border:1px solid var(--line2);background:var(--surface);color:var(--primary);font-size:var(--t150);cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0">🔑</button>
                 <button onClick="{{ u.remove }}" title="Видалити" style="width:38px;height:38px;flex-shrink:0;border-radius:11px;border:1px solid var(--line2);background:var(--surface);color:var(--debt);font-size:var(--t150);cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0">🗑</button>
@@ -2178,7 +2179,12 @@ window.addEventListener('appinstalled', function () {
             <div class="tnum" style="font-size:var(--t110);font-weight:600;color:var(--muted);line-height:1.5">{{ diagSrvTxt }}</div>
             <div style="font-size:var(--t110);font-weight:800;color:{{ diagFg }};line-height:1.4;margin-top:4px">{{ diagHint }}</div>
             </sc-if>
+            <sc-if value="{{ diagReadHas }}" hint-placeholder-val="{{ false }}">
+            <div style="font-size:var(--t110);font-weight:800;color:{{ diagReadFg }};line-height:1.4;margin-top:4px">{{ diagReadTxt }}</div>
+            </sc-if>
             <button onClick="{{ cloudCompare }}" disabled="{{ diagBusy }}" style="width:100%;height:38px;border-radius:11px;border:1px solid var(--line2);background:var(--chipBg);color:var(--ink);font-size:var(--t115);font-weight:700;cursor:pointer;margin-top:8px">{{ diagBtn }}</button>
+            <!-- повне довантаження показань: лише додає, нічого не видаляє -->
+            <button onClick="{{ cloudPullAll }}" disabled="{{ cloudBusy }}" style="width:100%;height:38px;border-radius:11px;border:1px solid var(--primBd);background:var(--primTint);color:var(--primary);font-size:var(--t115);font-weight:800;cursor:pointer;margin-top:8px">{{ pullAllBtn }}</button>
           </div>
           <!-- довідник (прилади, № актів, паспорт) з сервера БЕЗ втрати показань — для будь-кого -->
           <button onClick="{{ cloudRefreshBase }}" disabled="{{ cloudBusy }}" style="width:100%;height:44px;border-radius:13px;border:1px solid var(--primBd);background:var(--primTint);color:var(--primary);font-size:var(--t120);font-weight:800;cursor:pointer;margin-bottom:9px">⟳ Оновити довідник з сервера</button>
@@ -2768,7 +2774,7 @@ class Component extends DCLogic {
   // робітника підхопив оновлення. Міняючи її, ОДНОЧАСНО оновіть APP_VERSION у
   // sw.js — звідти будується ім'я кешу оболонки, тож один bump і показує тост
   // «є оновлення», і скидає старий кеш. Парність перевіряє tests/check-app.js.
-  static get APP_VERSION(){ return '2026.12.01.2'; }
+  static get APP_VERSION(){ return '2026.12.08.3'; }
   // Коли service worker нової версії перебирає контроль (стара вкладка відкрита),
   // показуємо тост із кнопкою перезавантаження — інакше робітник тижнями ходить
   // зі старою оболонкою й ніхто цього не бачить.
@@ -3286,12 +3292,20 @@ class Component extends DCLogic {
   openAdmin(){ this.setState({ adminOpen: true, authError: '' }); }
   closeAdmin(){ this.setState({ adminOpen: false, authError: '' }); }
   async cloudSync(silent){
-    if (!this.db || this.state.cloudBusy) return;
+    if (!this.db) return;
+    // синхронізація вже йде — зміна, зроблена зараз, у її пакет не потрапила:
+    // запам'ятовуємо й запускаємо ще одну одразу після поточної (а не через 20 с)
+    if (this.state.cloudBusy) { this._syncAgain = true; return; }
+    this._syncAgain = false;
     this.setState({ cloudBusy: true, importError: '' });
     try {
       const km = this._houseKeyMap();
       const pushSrc = this.db.readings.filter(r => r.src === 'field' && !r.synced);
       const push = pushSrc.map(r => this._mapReadingOut(r, km));
+      // знімок at на момент відправки: показання, змінене ПІД ЧАС запиту, на
+      // сервер у цьому пакеті не пішло — воно лишається в черзі
+      const pushAt = pushSrc.map(r => r.at);
+      const fullPull = !!this._fullPull;   // «Довантажити всі показання з сервера»
       const pushIds = pushSrc.map((r, i) => ({ r, id: { account: push[i].account, wt: push[i].wt, meterNo: push[i].meterNo } }));
       // Розподіл штовхають на сервер лише ті, хто ним керує (адмін/старший).
       // Але тепер це НЕ ціла-мапа-перезапис: разом із assignments шлемо
@@ -3300,7 +3314,7 @@ class Component extends DCLogic {
       // (звідси було блимання розподілу). Приймають (зливають) серверне ВСІ.
       const canManageAsg = (l => l === 'admin' || l === 'lead')(this._lvl(this.state.authUser));
       const payload = { role: this.state.role, by: this.state.me || '', baseSig: this._baseSig(),
-        since: this.state.lastPull || 0, readings: push,
+        since: fullPull ? 0 : (this.state.lastPull || 0), readings: push,   // повне довантаження — усі показання сервера
         contacts: this.state.contacts || {}, routes: this.state.route || {},
         closedAt: this.state.closedAt || 0,     // мітка «закриття місяця» — бригадна
         periodKey: this.state.periodKey || '', periodAt: this.state.periodAt || 0,   // відкритий звітний період — бригадний
@@ -3308,7 +3322,8 @@ class Component extends DCLogic {
         deletes: this.state.deletes || {},      // тумбстоуни видалених показань
         houseDels: this.state.houseDels || {},  // видалені прилади — бригадні
         swaps: this.state.swaps || {},          // заміни приладів — бригадні
-        fopMarks: this.state.fopMarks || {} };  // мітки оператора ФОП «заведено»
+        fopMarks: this.state.fopMarks || {},    // мітки оператора ФОП «заведено»
+        appVer: Component.APP_VERSION };        // версія на цьому пристрої — видно старшому
       if (canManageAsg) { payload.assignments = this.state.assignments || {}; payload.assignmentsAt = this.state.assignmentsAt || {}; }
       const resp = await this._apiFetch('/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       if (!resp.ok) throw new Error('сервер відповів ' + resp.status);
@@ -3325,19 +3340,32 @@ class Component extends DCLogic {
       const srvSig = data.baseAt + '|' + data.baseN + '|' + data.baseActs;
       const differs = data.baseN != null && !this.state.baseDirty && (Ls.n !== Number(data.baseN) || Ls.acts !== Number(data.baseActs)) && this._baseFixSig !== srvSig;
       if (data.hasBase && (Number(data.baseAt) > (Number(this.state.baseAt) || 0) || differs)) {
-        this._baseFixSig = srvSig;
         try {
           const br = await this._apiFetch('/base', { cache: 'no-store' });
           if (br.ok) { const bd = await br.json();
             if (Array.isArray(bd.houses) && bd.houses.length) {
               baseMerged = this._mergeBaseHouses(bd.houses, bd.boilers);
+              this._baseFixSig = srvSig;   // лише після УСПІШНОГО злиття — збій мережі не «гасить» довантаження
               this.state.baseAt = Number(bd.baseAt) || Number(data.baseAt) || 0;
             } }
         } catch (e) { /* наступна синхронізація спробує знову */ }
       }
       const res = this._mergeReadings(data.readings || []);
-      this.db.readings.forEach(r => { if (r.src === 'field') r.synced = true; });
-      pushIds.forEach(({ r, id }) => { if (!r.srvId && id.account) r.srvId = id; });
+      // НАДІСЛАНИМ позначаємо ЛИШЕ те, що справді пішло в цьому пакеті й що
+      // сервер підтвердив (ключ є в keys). Раніше позначались УСІ польові — і
+      // показання, збережене під час запиту, ставало «надісланим», хоча на сервер
+      // не йшло; звірка нижче не знаходила його там і СТИРАЛА з пристрою.
+      // Так само пакет, який сервер не прийняв (обрізаний, завеликий), лишається
+      // в черзі, а не губиться.
+      const srvKeySet = Array.isArray(data.keys) ? this._srvKeys(data.keys) : null;
+      pushSrc.forEach((r, i) => {
+        if (r.synced || r.at !== pushAt[i]) return;          // змінили під час запиту — піде наступним
+        const p = push[i];
+        if (srvKeySet && p.account && !srvKeySet.has(this._readKey(p.account, p.date, p.wt, p.isControl, p.meterNo))
+          && !srvKeySet.has(this._legacyReadKey(p.account, p.date, p.wt, p.isControl))) return;
+        r.synced = true;
+      });
+      pushIds.forEach(({ r, id }) => { if (r.synced && !r.srvId && id.account) r.srvId = id; });
       // розподіл: зводимо по ключах (новіша мітка перемагає) — і старші теж, щоб
       // бригада сходилась, а не воювала цілими мапами
       this._mergeAssignments(data.assignments, data.assignmentsAt);
@@ -3363,35 +3391,44 @@ class Component extends DCLogic {
       this._dropSwapStale();                            // дубль-картка після заміни
       if (this._rebaseAfterOpen()) this._persist();     // повірка/заміна прийшла пізніше за показання
       if (this._mergeFopMarks(data.fopMarks)) this._saveSettings({ fopMarks: this.state.fopMarks });
-      // СЕРВЕР — ЄДИНЕ ДЖЕРЕЛО ПРАВДИ. keys — повний набір ключів показань, що
-      // ЗАРАЗ є на сервері. Будь-яке НАШЕ вже синхронізоване польове показання,
-      // якого там немає, — видалене будь-ким у бригаді → прибираємо і в себе.
-      // Це надійніше за тумбстоуни (не залежить від того, чи дійшла мапа міток і
-      // чи збігся ключ на кожному пристрої): «видалив — зникло в усіх». Базу й
-      // ще не відправлені (offline) показання не чіпаємо; звіряємо лише коли
-      // сервер справді ініціалізований (hasBase) і прислав список.
+      if (data.devices && typeof data.devices === 'object') this.state.devices = data.devices;
+      // ЗВІРКА З СЕРВЕРОМ. keys — повний набір ключів показань, що ЗАРАЗ є на
+      // сервері. Наше вже синхронізоване польове показання, якого там НЕМАЄ:
+      //  • якщо його видалили (є тумбстоун) — _applyDeletes вище вже прибрав його;
+      //  • інакше НІКОЛИ не стираємо, а надсилаємо ПОВТОРНО (знімаємо «synced»).
+      // Раніше відсутність на сервері вважалась видаленням — і будь-який збій
+      // (сервер відновили з бекапу, пакет загубився, гонка) стирав показання
+      // на всіх пристроях. Тепер стирання — лише за явною міткою видалення,
+      // а сервер, що «забув» показання, отримує його назад від телефонів.
+      let repushed = 0;
       if (Array.isArray(data.keys) && data.hasBase) {
-        const srvKeys = new Set(data.keys), km2 = this._houseKeyMap();
-        this.db.readings = this.db.readings.filter(r => {
-          if (r.src !== 'field' || !r.synced) return true;            // база / offline-черга — лишаємо
+        const srvKeys = this._srvKeys(data.keys), km2 = this._houseKeyMap();
+        const onServer = (r) => {
           if (r.srvId && r.srvId.account) {                            // відома серверна адреса
             const d = r.srvId;
             return srvKeys.has(this._readKey(d.account, r.date, d.wt, r.isControl, d.meterNo))
               || srvKeys.has(this._legacyReadKey(d.account, r.date, d.wt, r.isControl));
           }
-          const k = km2[r.houseId]; if (!k || !k.account) return true; // не можемо звірити — лишаємо
-          // приймаємо і новий ключ (з № лічильника), і старий — інакше клієнт із
-          // новим ключем проти ще не оновленого api.php вирішив би, що всі його
-          // показання видалені, і стер би їх у себе
+          const k = km2[r.houseId]; if (!k || !k.account) return true; // не можемо звірити — лишаємо як є
+          // і новий ключ (з № лічильника), і старий (сервер ще без № у ключі)
           const mno = this._readMeterNo(r, km2);
           if (srvKeys.has(this._readKey(k.account, r.date, k.wt, r.isControl, mno))) { r.srvId = { account: k.account, wt: k.wt, meterNo: mno }; return true; }
           if (srvKeys.has(this._legacyReadKey(k.account, r.date, k.wt, r.isControl))) return true;
-          // за поточними даними приладу не знайшли — можливо, змінився вид обліку:
-          // шукаємо під іншим видом, перш ніж вважати показання видаленим
+          // можливо, змінився вид обліку — шукаємо під іншим видом
           const alt = k.wt === 'kom' ? 'rozp' : 'kom';
           if (srvKeys.has(this._readKey(k.account, r.date, alt, r.isControl, mno))) { r.srvId = { account: k.account, wt: alt, meterNo: mno }; return true; }
           return false;
+        };
+        this.db.readings.forEach(r => {
+          if (r.src !== 'field' || !r.synced) return;                  // база / черга — не звіряємо
+          if (!onServer(r)) { r.synced = false; repushed++; }          // повернемо на сервер наступною синхронізацією
         });
+      }
+      // «Стан даних»: скільки показань на сервері й скільки з них немає на пристрої
+      if (Array.isArray(data.keys) && this.state.srvBase) {
+        this.state.srvBase.rn = data.keys.length;
+        const mf = this._missingFromServer(data.keys);
+        this.state.srvBase.missing = mf.miss; this.state.srvBase.noHouse = mf.noHouse;
       }
       this._mergeContacts(data.contacts);
       this._mergeRoutes(data.routes);
@@ -3401,17 +3438,27 @@ class Component extends DCLogic {
       const patch = { cloudBusy: false, rev: this.state.rev + 1 };
       // тихо (автосинхронізація): без спливаючого повідомлення й без закриття панелі,
       // але дашборд оновиться сам (rev++). Показуємо тост лише коли є що показати.
-      if (!silent || res.added > 0 || push.length > 0 || (baseMerged && baseMerged.added > 0)) {
+      if (fullPull) {
+        this._fullPull = false;
+        patch.importOpen = true; patch.importName = 'Показання з сервера';
+        patch.importMeta = 'довантажено +' + res.added + ' показань' + (res.updated ? ' · оновлено ' + res.updated : '')
+          + (res.skipped ? ' · ' + res.skipped + ' не мають приладу в довіднику (лишаються на сервері)' : '') + ' · нічого не видалено';
+      } else if (!silent || res.added > 0 || push.length > 0 || repushed > 0 || (baseMerged && baseMerged.added > 0)) {
         patch.importOpen = true; patch.importName = 'Синхронізація з сервером';
         patch.importMeta = 'надіслано ' + push.length + ' · отримано +' + res.added + ' нових' + (data.warnBase ? ' · ⚠ інша база' : '')
-          + (baseMerged && (baseMerged.added || baseMerged.updated) ? ' · довідник: +' + baseMerged.added + ' приладів' : '');
+          + (baseMerged && (baseMerged.added || baseMerged.updated) ? ' · довідник: +' + baseMerged.added + ' приладів' : '')
+          + (repushed ? ' · ' + repushed + ' показань немає на сервері — надсилаю повторно' : '');
         if (!silent) patch.settingsOpen = false;
       }
       this.setState(patch);
       // є неопубліковані правки довідника (картка, новий прилад, акти) — старший
       // надсилає їх сам; сервер зводить прилад за приладом
       if (this.state.baseDirty && this._canManageBase()) setTimeout(() => this.cloudPublishBase({ auto: true }), 0);
+      // під час запиту щось змінили (показання, правка, видалення) — доносимо одразу
+      if (this._syncAgain) { this._syncAgain = false; this._kickSync(); }
     } catch (err) {
+      this._syncAgain = false;   // без зв'язку не крутимо повтори — наступний тік автосинхронізації
+      this._fullPull = false;
       this.setState({ cloudBusy: false, ...(silent ? {} : { importError: 'Синхронізація не вдалася: ' + this._errText(err) }) });
     }
   }
@@ -3649,6 +3696,34 @@ class Component extends DCLogic {
     return { n: hs.length, acts: hs.filter(h => String(h.act || '').trim()).length, readings: rs.length,
       pend: this._pendingCount(), baseAt: Number(this.state.baseAt) || 0 };
   }
+  // Скільки показань із сервера (keys) немає на цьому пристрої. Ключ показання —
+  // за його серверною адресою (_rid); запис без № лічильника збігається за
+  // старим ключем (особовий|дата|вид|контр.).
+  // Скільки показань сервера немає на пристрої: miss — для приладів довідника
+  // (їх довантажить «Довантажити всі»), noHouse — для особових, яких у довіднику
+  // немає (такі показання лишаються на сервері, на пристрій їх нікуди покласти)
+  _missingFromServer(keys){
+    const km = this._houseKeyMap(), full = new Set(), legNoM = new Set(), leg = new Set(), accs = new Set();
+    this.db.houses.forEach(h => { const a = this._normAddr(h.account); if (a) accs.add(a); });
+    this.db.readings.forEach(r => { const d = this._rid(r, km);
+      const lk = this._legacyReadKey(d.account, r.date, d.wt, r.isControl);
+      full.add(lk + '|' + this._normAddr(d.meterNo)); leg.add(lk); if (!this._normAddr(d.meterNo)) legNoM.add(lk); });
+    let miss = 0, noHouse = 0;
+    this._srvKeys(keys).forEach(k => { if (full.has(k)) return; const lk = k.slice(0, k.lastIndexOf('|'));
+      if ((k.endsWith('|') && leg.has(lk)) || legNoM.has(lk)) return;
+      const p = k.split('|'); if (!accs.has(p.slice(0, p.length - 4).join('|'))) noHouse++; else miss++; });
+    return { miss, noHouse };
+  }
+
+  // Довантажити ВСІ показання з сервера (а не лише нові з останньої
+  // синхронізації): заповнює пропуски на пристрої. Лише додає й оновлює —
+  // нічого не видаляє; черга пристрою при цьому теж надсилається.
+  async cloudPullAll(){
+    if (!this.db || !this.state.cloud) { this.setState({ importError: 'Сервер недоступний — довантажити неможливо' }); return; }
+    if (this.state.cloudBusy && !(await this._waitCloudIdle())) { this.setState({ importError: 'Сервер зайнятий синхронізацією — спробуйте ще раз' }); return; }
+    this._fullPull = true;
+    await this.cloudSync(false);
+  }
   async cloudCompare(){
     if (!this.state.cloud) { this.setState({ diag: { err: 'сервер недоступний — працюємо офлайн', at: Date.now() } }); return; }
     this.setState({ diagBusy: true });
@@ -3658,7 +3733,7 @@ class Component extends DCLogic {
       const d = await resp.json();
       const hs = Array.isArray(d.houses) ? d.houses : [];
       this.setState({ diagBusy: false, diag: { at: Date.now(), srv: { n: hs.length, acts: hs.filter(h => String((h && h.act) || '').trim()).length,
-        baseAt: Number(d.baseAt) || 0, hasBase: !!d.hasBase } } });
+        baseAt: Number(d.baseAt) || 0, hasBase: !!d.hasBase, rn: d.readingsN != null ? Number(d.readingsN) : null } } });
     } catch (err) { this.setState({ diagBusy: false, diag: { err: this._errText(err), at: Date.now() } }); }
   }
   _diagView(){
@@ -3670,11 +3745,22 @@ class Component extends DCLogic {
       return this._dmy(d) + ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
     const out = { appVersion: Component.APP_VERSION, diagBusy: !!s.diagBusy, diagBtn: s.diagBusy ? 'Перевіряю…' : '⇄ Порівняти з сервером',
       diagLocalTxt: 'На пристрої: ' + L.n + ' приладів · з № акта ' + L.acts + ' · показань ' + L.readings + (L.pend ? ' · не вигружено ' + L.pend : ''),
-      diagHas: !!D, diagSrvTxt: '', diagHint: '', diagFg: 'var(--muted)' };
+      diagHas: !!D, diagSrvTxt: '', diagHint: '', diagFg: 'var(--muted)',
+      pullAllBtn: s.cloudBusy ? 'Синхронізація…' : '⤵ Довантажити всі показання з сервера', diagReadHas: false, diagReadTxt: '', diagReadFg: 'var(--muted)' };
+    // показання: скільки на сервері й скільки з них немає тут (з останньої синхронізації)
+    const sb = s.srvBase || {}, rnSrv = (D && D.srv && D.srv.rn != null) ? D.srv.rn : sb.rn;
+    if (sb.missing != null) {
+      out.diagReadHas = true;
+      const nh = sb.noHouse || 0, nhTxt = nh ? ' Ще ' + nh + ' ' + this._plural(nh, 'показання', 'показання', 'показань')
+        + ' — для особових, яких немає в довіднику: вони зберігаються на сервері.' : '';
+      if (sb.missing > 0) { out.diagReadTxt = 'На пристрої немає ' + sb.missing + ' ' + this._plural(sb.missing, 'показання', 'показання', 'показань')
+        + ' із сервера. Їх можна довантажити кнопкою нижче.' + nhTxt; out.diagReadFg = 'var(--primary)'; }
+      else { out.diagReadTxt = '✓ Усі показання сервера для приладів довідника є на пристрої.' + nhTxt; out.diagReadFg = 'var(--over)'; }
+    }
     if (!D) return out;
     if (D.err) { out.diagSrvTxt = 'Сервер: ' + D.err; out.diagFg = 'var(--debt)'; return out; }
     const S = D.srv, lead = (l => l === 'admin' || l === 'lead')(this._lvl(s.authUser));
-    out.diagSrvTxt = 'На сервері: ' + S.n + ' приладів · з № акта ' + S.acts + ' · база опублікована ' + when(S.baseAt);
+    out.diagSrvTxt = 'На сервері: ' + S.n + ' приладів · з № акта ' + S.acts + (rnSrv != null ? ' · показань ' + rnSrv : '') + ' · база опублікована ' + when(S.baseAt);
     if (s.baseDirty && this._canManageBase()) { out.diagHint = '⟳ Ваші правки довідника надсилаються на сервер автоматично…'; out.diagFg = 'var(--primary)'; }
     else if (!S.hasBase) { out.diagHint = lead ? 'На сервері немає бази — натисніть «Опублікувати базу на сервер».' : 'На сервері немає бази — старший має її опублікувати.'; out.diagFg = 'var(--debt)'; }
     else if (L.n === S.n && L.acts === S.acts) { out.diagHint = '✓ Довідник збігається з сервером.'; out.diagFg = 'var(--over)'; }
@@ -4910,7 +4996,13 @@ class Component extends DCLogic {
   // затирало перше при синхронізації — на сервері лишалось одне з двох.
   _readKey(acc, date, wt, ctrl, mno){ return this._legacyReadKey(acc, date, wt, ctrl) + '|' + this._normAddr(mno); }
   // ключ старого формату (без № лічильника) — для сумісності зі старими записами
-  _legacyReadKey(acc, date, wt, ctrl){ return this._normAddr(acc) + '|' + (date || '') + '|' + (wt || '') + '|' + (ctrl ? 'k' : ''); }
+  _legacyReadKey(acc, date, wt, ctrl){ return this._normAddr(acc) + '|' + (date || '') + '|' + (wt || 'kom') + '|' + (ctrl ? 'k' : ''); }
+  // ключі показань від сервера → у тому ж вигляді, що й наші: старий сервер
+  // писав порожній вид обліку для показань без wt, а застосунок — «kom»; без
+  // цього такі показання вважались відсутніми на сервері й надсилались повторно
+  // (на сервері з'являлась друга копія)
+  _srvKeys(keys){ return new Set((keys || []).map(k => { const p = String(k).split('|');
+    if (p.length >= 5 && p[p.length - 3] === '') { p[p.length - 3] = 'kom'; return p.join('|'); } return String(k); })); }
   _mergeReadings(incoming){
     const km = this._houseKeyMap();
     // будинки за (особовий + тип води); запасний ключ — лише за особовим
@@ -8379,7 +8471,7 @@ class Component extends DCLogic {
       lastSyncTxt: s.lastSyncAt ? this._agoTxt(s.lastSyncAt) : '',
       cloud: !!s.cloud, cloudBusy: !!s.cloudBusy,
       cloudSync: () => this.cloudSync(), cloudPublishBase: () => this.cloudPublishBase(), cloudLoadBase: () => this.cloudLoadBase(), cloudRefreshBase: () => this.cloudRefreshBase(),
-      cloudCompare: () => this.cloudCompare(), ...this._diagView(), cloudLoadAssign: () => this.cloudLoadAssign(),
+      cloudCompare: () => this.cloudCompare(), cloudPullAll: () => this.cloudPullAll(), ...this._diagView(), cloudLoadAssign: () => this.cloudLoadAssign(),
       cloudPublishAssign: () => this.cloudPublishAssign(),
       cloudOff: !s.cloud,
       // статус синхронізації для сторінки користувача
@@ -8463,7 +8555,15 @@ class Component extends DCLogic {
         roleTxt: l === 'admin' ? 'Адміністратор' : (l === 'lead' ? 'Старший' : (l === 'operator' ? 'Оператор ФОП' : 'Робітник')),
         roleFg: l === 'admin' ? 'var(--debt)' : (l === 'lead' ? 'var(--primary)' : 'var(--muted2)'),
         roleBg: l === 'admin' ? 'var(--debtTint)' : (l === 'lead' ? 'var(--primTint)' : 'var(--chipBg)'),
-        isReset: s.pinResetId === u.id, remove: () => this.removeUser(u.id), startReset: () => this.startPinReset(u.id) }; }),
+        isReset: s.pinResetId === u.id, remove: () => this.removeUser(u.id), startReset: () => this.startPinReset(u.id),
+        // версія застосунку на пристрої цього користувача (з останньої синхронізації)
+        ...(() => { const d = (s.devices || {})[u.name];
+          if (!d) return { verTxt: '📱 ще не синхронізувався після оновлення сервера', verFg: 'var(--muted2)' };
+          // стара версія застосунку номера не надсилає
+          if (!d.ver) return { verTxt: '📱 СТАРА версія застосунку — оновіть · ' + this._agoTxt(d.at), verFg: 'var(--debt)' };
+          const ok = d.ver === Component.APP_VERSION, older = !ok && d.ver < Component.APP_VERSION;
+          return { verTxt: '📱 версія ' + d.ver + (older ? ' — СТАРА, оновіть застосунок' : (ok ? ' ✓' : '')) + ' · ' + this._agoTxt(d.at),
+            verFg: older ? 'var(--debt)' : (ok ? 'var(--over)' : 'var(--muted2)') }; })() }; }),
       nuName: s.nuName, nuPin: s.nuPin,
       onNuName: this.setField('nuName'), onNuPin: this.setField('nuPin'),
       // вибір рівня доступу нового користувача (3 варіанти)
