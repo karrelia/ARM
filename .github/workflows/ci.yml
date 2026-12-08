@@ -28,5 +28,22 @@ jobs:
           npx playwright install --with-deps chromium
       - name: Рендер-тест застосунку
         run: node tests/render-check.js
+      # Два пристрої (ПК старшого й телефон робітника, окремі сховища, частина часу
+      # офлайн) проти справжнього server.js на тимчасовій теці даних.
+      - name: Тест синхронізації між пристроями
+        run: node tests/sync-check.js
+      # Робочий сервер — Apache + api.php (SQLite). Той самий сценарій двох
+      # пристроїв — проти нього, плюс перевірки сховища: перенесення з db.json,
+      # пошкоджений файл, одночасні записи, резервна копія.
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: pdo_sqlite, mbstring
       - name: Лінт api.php
         run: php -l api.php
+      - name: Сховище api.php (SQLite)
+        run: node tests/php-store-check.js
+      - name: Тест синхронізації між пристроями (api.php + SQLite)
+        run: node tests/sync-check.js
+        env:
+          ARM_BACKEND: php

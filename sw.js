@@ -15,7 +15,7 @@
 // застосунок помічає оновлення (_checkForUpdate), а ім'я кешу робимо похідним,
 // щоб один bump версії і показував тост «є оновлення», і скидав старий кеш
 // оболонки. Розбіжність ловить tests/check-app.js.
-const APP_VERSION = '2026.11.23';
+const APP_VERSION = '2026.12.08.3';
 const CACHE = 'arm-teplo-shell-' + APP_VERSION;
 // оболонка застосунку для офлайн-кешу
 const CORE = [
@@ -83,7 +83,13 @@ self.addEventListener('fetch', (e) => {
   if (req.mode === 'navigate') {
     e.respondWith((async () => {
       const net = fetch(req).then((r) => {
-        const cp = r.clone(); caches.open(CACHE).then((c) => c.put('./index.html', cp));
+        // кешуємо як оболонку ЛИШЕ справжню сторінку застосунку: 404/500, редирект
+        // чи сторінка входу публічного Wi-Fi затерли б робочу копію, і без мережі
+        // застосунок більше не відкрився б
+        const page = url.pathname === '/' || /\/(index\.html)?$/.test(url.pathname);
+        if (page && r && r.ok && r.type === 'basic' && !r.redirected) {
+          const cp = r.clone(); caches.open(CACHE).then((c) => c.put('./index.html', cp));
+        }
         return r;
       });
       try {

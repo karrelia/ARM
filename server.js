@@ -18,7 +18,8 @@ const path = require('path');
 
 const ROOT = __dirname;
 const PORT = parseInt(process.env.PORT || '8083', 10);
-const DATA_DIR = path.join(ROOT, 'arm-data');
+// ARM_DATA_DIR — інша тека даних (тести синхронізації піднімають сервер на тимчасовій)
+const DATA_DIR = process.env.ARM_DATA_DIR ? path.resolve(process.env.ARM_DATA_DIR) : path.join(ROOT, 'arm-data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
 const PHOTOS_DIR = path.join(DATA_DIR, 'photos'); // фото винесені з db.json в окремі файли
@@ -32,7 +33,7 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; cha
   '.webmanifest': 'application/manifest+json' };
 
 // ---------- сховище ----------
-function emptyDb(){ return { houses: [], boilers: [], readings: [], assignments: {}, assignmentsAt: {}, contacts: {}, routes: {}, closedAt: 0, periodKey: '', periodAt: 0, purgeBefore: '', purgeAt: 0, deletes: {}, swaps: {}, baseSig: '', savedAt: 0 }; }
+function emptyDb(){ return { houses: [], boilers: [], readings: [], assignments: {}, assignmentsAt: {}, contacts: {}, routes: {}, closedAt: 0, periodKey: '', periodAt: 0, purgeBefore: '', purgeAt: 0, deletes: {}, swaps: {}, houseDels: {}, fopMarks: {}, devices: {}, baseSig: '', savedAt: 0, baseAt: 0 }; }
 // Розподіл зводиться по КЛЮЧАХ із мітками часу (як contacts/routes), а не цілою
 // мапою — інакше два старших/адміни затирають правки одне одного (розподіл «блимає»).
 // Міграція: наявним призначенням без мітки даємо базову «1» (живуть, але програють
@@ -77,9 +78,17 @@ function mergeStampedMap(target, incoming, fields){
 }
 function mergeContacts(db, incoming){ db.contacts = mergeStampedMap(db.contacts, incoming, ['name', 'phone']); }
 function mergeRoutes(db, incoming){ db.routes = mergeStampedMap(db.routes, incoming, ['mode', 'date', 'time', 'note']); }
+// Файлу ще немає — порожня база. Файл Є, але не читається / пошкоджений —
+// ПОМИЛКА, а не порожня база: інакше наступний же запис затер би всі дані
+// порожнечею (лишився б тільки денний бекап).
 function loadDb(){
-  try { return JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); }
-  catch (e) { return emptyDb(); }
+  let raw;
+  try { raw = fs.readFileSync(DB_FILE, 'utf8'); }
+  catch (e) { if (e && e.code === 'ENOENT') return emptyDb(); throw new Error('не вдалося прочитати базу: ' + e.message); }
+  let db;
+  try { db = JSON.parse(raw); } catch (e) { throw new Error('файл бази пошкоджено (arm-data/db.json) — відновіть із arm-data/backup/'); }
+  if (!db || typeof db !== 'object' || !Array.isArray(db.readings) || !Array.isArray(db.houses)) throw new Error('файл бази має невідомий формат');
+  return db;
 }
 // Щоденна резервна копія db.json (перша зміна за день робить знімок ПОПЕРЕДНЬОГО
 // стану). Захищає історію показань від збою диска чи помилкового POST. Тримаємо
@@ -242,7 +251,42 @@ const norm = s => String(s == null ? '' : s).trim().toLowerCase().replace(/\s+/g
 // № лічильника — ОБОВ'ЯЗКОВА частина ключа: у будинку буває два прилади з
 // ОДНАКОВИМ особовим і типом води; без нього друге показання затирало перше.
 function keyOf(r){ return legacyKeyOf(r) + '|' + norm(r.meterNo); }
-function legacyKeyOf(r){ return norm(r.account) + '|' + (r.date || '') + '|' + (r.wt || '') + '|' + (r.isControl ? 'k' : ''); }
+// старі показання без виду обліку = комерційний (kom), як і в застосунку (інакше
+// застосунок не впізнавав їх, надсилав повторно з «kom», і з'являлась друга копія)
+function legacyKeyOf(r){ return norm(r.account) + '|' + (r.date || '') + '|' + (r.wt || 'kom') + '|' + (r.isControl ? 'k' : ''); }
+// ТОЧНІ КОПІЇ одного показання (та сама адреса й УСІ значення, різняться лише
+// службові поля) — лишаємо першу, решту прибираємо; прибране — у
+// arm-data/backup/dedupe-ДАТА.json. Хоч одне значення різниться — лишаються всі.
+function readingCanon(r){
+  const c = Object.assign({}, r);
+  ['id', 'srvAt', 'synced', 'houseId', 'srvId'].forEach(f => { delete c[f]; });
+  if (!c.wt) c.wt = 'kom';
+  if (c.meterNo === '' || c.meterNo == null) delete c.meterNo;
+  return JSON.stringify(Object.keys(c).sort().reduce((o, k) => { o[k] = c[k]; return o; }, {}));
+}
+function dedupeCopies(db){
+  const cnt = {};
+  db.readings.forEach(r => { const k = keyOf(r); cnt[k] = (cnt[k] || 0) + 1; });
+  const seen = {}, kept = [], gone = [];
+  db.readings.forEach(r => {
+    const k = keyOf(r);
+    if (cnt[k] < 2) { kept.push(r); return; }
+    const c = readingCanon(r);
+    if (!seen[k]) seen[k] = new Set();
+    if (seen[k].has(c)) { gone.push(r); return; }
+    seen[k].add(c); kept.push(r);
+  });
+  if (!gone.length) return 0;
+  // спершу копія прибраного на диск; не вдалося — виняток, база не змінюється
+  const dir = path.join(DATA_DIR, 'backup'); ensureDataDir(); fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'dedupe-' + new Date().toISOString().slice(0, 10) + '.json');
+  let old = []; try { old = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) {}
+  if (!Array.isArray(old)) old = [];
+  old.push({ at: new Date().toISOString(), removed: gone });
+  const tmp = file + '.' + process.pid + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(old)); fs.renameSync(tmp, file);
+  db.readings = kept;
+  return gone.length;
+}
 function mergeReadings(db, incoming){
   const now = Date.now();
   const index = {}, legacyIndex = {};
@@ -287,6 +331,79 @@ function applyPurge(db){
   db.readings = db.readings.filter(r => !(periodOf(r) < key && (Number(r.at) || 0) <= lim));
   return before - db.readings.length;
 }
+// Зведення ДОВІДНИКА прилад за приладом (автопублікація з пристроїв старших):
+// ключ — особовий + № лічильника; після заміни приладу — за номером до заміни.
+// Новіша правка (upAt) перемагає, прилади, яких у пакеті нема, лишаються —
+// тож два старших не затирають довідник одне одного.
+function houseKey(h){ return norm(h && h.account) + '|' + norm(h && h.meterNo); }
+function mergeHouses(db, incoming){
+  if (!Array.isArray(db.houses)) db.houses = [];
+  const byKey = new Map(), byId = new Set(); let maxId = 0;
+  db.houses.forEach((h, i) => { byKey.set(houseKey(h), i); byId.add(String(h.id)); maxId = Math.max(maxId, Number(h.id) || 0); });
+  let added = 0, updated = 0;
+  const dels = db.houseDels || {};
+  (incoming || []).forEach(inc => {
+    if (!inc || typeof inc !== 'object') return;
+    const dAt = Number(dels[houseDelKey(inc)]) || 0;
+    if (dAt && dAt >= (Number(inc.upAt) || 0)) return;   // прилад видалили — не повертаємо
+    let i = byKey.get(houseKey(inc));
+    if (i === undefined) {                       // № / особовий змінили в картці: попередні ключі
+      const pk = Array.isArray(inc.prevKeys) ? inc.prevKeys : [];
+      for (let j = pk.length - 1; j >= 0 && i === undefined; j--) { const x = byKey.get(pk[j]); if (x !== undefined) i = x; }
+    }
+    if (i === undefined) {                       // прилад замінили: на сервері ще старий №
+      const olds = (Array.isArray(inc.meterSwaps) ? inc.meterSwaps : []).map(w => norm(w && w.oldNo));
+      i = db.houses.findIndex(h => norm(h.account) === norm(inc.account) && olds.includes(norm(h.meterNo)));
+      if (i < 0) i = undefined;
+    }
+    // ЗАСТАРІЛА копія приладу ДО заміни (з пристрою, що про заміну ще не знає):
+    // на сервері цей № уже замінено — не додаємо як новий прилад (інакше дубль)
+    if (i === undefined && isSwappedOut(db.houses, inc)) return;
+    if (i !== undefined) {
+      const ex = db.houses[i];
+      if ((Number(inc.upAt) || 0) >= (Number(ex.upAt) || 0)) { db.houses[i] = Object.assign({}, inc, { id: ex.id }); byKey.set(houseKey(db.houses[i]), i); updated++; }
+    } else {
+      const rec = Object.assign({}, inc);
+      if (byId.has(String(rec.id))) rec.id = ++maxId; else maxId = Math.max(maxId, Number(rec.id) || 0);
+      db.houses.push(rec); byKey.set(houseKey(rec), db.houses.length - 1); byId.add(String(rec.id)); added++;
+    }
+  });
+  return { added, updated };
+}
+// Прилад x — стара копія (до заміни) приладу y того самого особового: № x є
+// «старим №» у заміні y, а сам x цієї заміни не має.
+// Те саме після звичайної зміни № у картці: ключ x («особовий|№») є серед
+// попередніх ключів (prevKeys) іншого приладу y, а сам x ключа y не знає.
+function isSwappedOut(houses, x){
+  const no = norm(x && x.meterNo); if (!no) return false;
+  const kx = houseKey(x);
+  return (houses || []).some(y => y !== x && norm(y.account) === norm(x.account) && norm(y.meterNo) !== no
+    && ((Array.isArray(y.meterSwaps) ? y.meterSwaps : []).some(w => norm(w && w.oldNo) === no)
+        || (Array.isArray(y.prevKeys) && y.prevKeys.includes(kx)))
+    && !(Array.isArray(x.meterSwaps) ? x.meterSwaps : []).some(w => norm(w && w.oldNo) === norm(y.meterNo) && norm(w && w.newNo) === no)
+    && !(Array.isArray(x.prevKeys) && x.prevKeys.includes(houseKey(y))));
+}
+// прибрати вже створені такі дублі (показання на сервері з приладами не зв'язані)
+function dropSwapStale(db){
+  if (!Array.isArray(db.houses)) return 0;
+  const before = db.houses.length;
+  db.houses = db.houses.filter(x => !isSwappedOut(db.houses, x));
+  return before - db.houses.length;
+}
+// ВИДАЛЕННЯ ПРИЛАДІВ — бригадні тумбстоуни: ключ приладу → час. Прилад, правлений
+// ПІСЛЯ видалення (upAt новіший), лишається. Ключ — як у клієнта (_houseDelKey).
+function houseDelKey(h){ const k = houseKey(h); return k !== '|' ? k : ('@' + norm(h && h.address) + '#' + (h && h.id)); }
+function mergeHouseDels(db, inc){
+  if (!db.houseDels || typeof db.houseDels !== 'object') db.houseDels = {};
+  if (inc && typeof inc === 'object') for (const k in inc) { const at = Number(inc[k]) || 0; if (at > (Number(db.houseDels[k]) || 0)) db.houseDels[k] = at; }
+}
+function applyHouseDels(db){
+  const d = db.houseDels || {}; if (!Object.keys(d).length || !Array.isArray(db.houses)) return 0;
+  const before = db.houses.length;
+  db.houses = db.houses.filter(h => { const at = Number(d[houseDelKey(h)]) || 0; return !(at && at >= (Number(h.upAt) || 0)); });
+  return before - db.houses.length;
+}
+function baseStats(db){ const hs = db.houses || []; return { baseN: hs.length, baseActs: hs.filter(h => String((h && h.act) || '').trim()).length }; }
 function maxSrvAt(db){ let m = 0; db.readings.forEach(r => { if ((r.srvAt || 0) > m) m = r.srvAt; }); return m; }
 
 // ---------- HTTP ----------
@@ -365,14 +482,26 @@ async function handleApi(req, res, url){
     const db = loadDb();
     ensureAsgStamps(db);
     return sendJson(res, 200, { hasBase: db.houses.length > 0, houses: db.houses, boilers: db.boilers,
-      assignments: db.assignments, assignmentsAt: db.assignmentsAt || {}, contacts: db.contacts || {}, routes: db.routes || {}, baseSig: db.baseSig, savedAt: db.savedAt });
+      assignments: db.assignments, assignmentsAt: db.assignmentsAt || {}, contacts: db.contacts || {}, routes: db.routes || {}, baseSig: db.baseSig, savedAt: db.savedAt,
+      baseAt: db.baseAt || (db.houses.length ? 1 : 0), readingsN: db.readings.length });
   }
   // POST /api/base — старший публікує довідник (показання й розподіл зберігаються)
   if (p === '/api/base' && req.method === 'POST') {
     const body = await readBody(req);
     if (!body.houses || !body.houses.length) return sendJson(res, 400, { error: 'порожня база' });
     const db = loadDb();
-    db.houses = body.houses; db.boilers = body.boilers || []; db.baseSig = body.baseSig || '';
+    // mode 'merge' — автопублікація: зводимо прилад за приладом; інакше (кнопка
+    // «Опублікувати базу») — як і раніше, повна заміна довідника
+    if (body.mode === 'merge') {
+      mergeHouses(db, body.houses);
+      (body.boilers || []).forEach(b => { if (b && !(db.boilers || []).includes(b)) db.boilers = (db.boilers || []).concat([b]); });
+      if (body.baseSig) db.baseSig = body.baseSig;
+    } else { db.houses = body.houses; db.boilers = body.boilers || []; db.baseSig = body.baseSig || ''; }
+    mergeHouseDels(db, body.houseDels); applyHouseDels(db);
+    dropSwapStale(db);
+    // мітка версії ДОВІДНИКА: пристрої бригади бачать її в /sync і самі
+    // доливають нові прилади й правки паспорта, не чіпаючи своїх показань
+    db.baseAt = Date.now();
     // базові (архівні/імпортовані) показання — щоб робітник, який завантажить
     // базу, одразу бачив попередню історію (ідемпотентно, без дублювання)
     let baseAdded = 0;
@@ -383,7 +512,7 @@ async function handleApi(req, res, url){
     mergeRoutes(db, body.routes);
     db.savedAt = Date.now();
     saveDb(db);
-    return sendJson(res, 200, { ok: true, houses: db.houses.length, readings: db.readings.length, baseAdded, contacts: db.contacts || {}, routes: db.routes || {} });
+    return sendJson(res, 200, { ok: true, houses: db.houses.length, readings: db.readings.length, baseAdded, contacts: db.contacts || {}, routes: db.routes || {}, baseAt: db.baseAt });
   }
   // POST /api/sync — push черги + опційно розподіл; повертає ЛИШЕ показання,
   // змінені після body.since (інкрементально — щоб автосинхронізація не тягала
@@ -402,6 +531,9 @@ async function handleApi(req, res, url){
     }
     // очищення попередніх періодів — бригадне; новіша мітка перемагає
     mergePurge(db, body); applyPurge(db);
+    // видалені прилади — бригадні
+    mergeHouseDels(db, body.houseDels); applyHouseDels(db);
+    if (dropSwapStale(db)) db.baseAt = Date.now();   // дублі після заміни — прибрати в усіх
     // ТУМБСТОУНИ видалення: злити мітки (новіша перемагає) і прибрати показання
     if (!db.deletes || typeof db.deletes !== 'object') db.deletes = {};
     if (body.deletes && typeof body.deletes === 'object') {
@@ -410,6 +542,7 @@ async function handleApi(req, res, url){
     if (Object.keys(db.deletes).length) {
       db.readings = db.readings.filter(r => { const at = Number(db.deletes[keyOf(r)]) || 0; return !(at && at >= (r.at || r.srvAt || 0)); });
     }
+    dedupeCopies(db);
     // заміни приладів — бригадні; на кожен ключ перемагає новіша мітка
     if (!db.swaps || typeof db.swaps !== 'object') db.swaps = {};
     if (body.swaps && typeof body.swaps === 'object') {
@@ -417,6 +550,18 @@ async function handleApi(req, res, url){
         const inc = body.swaps[k]; if (!inc || typeof inc !== 'object') continue;
         const ex = db.swaps[k];
         if (!ex || (Number(inc.at) || 0) > (Number(ex.at) || 0)) db.swaps[k] = inc;
+      }
+    }
+    // версія застосунку на пристрої кожного користувача — щоб старший бачив, хто ще не оновився
+    if (!db.devices || typeof db.devices !== 'object') db.devices = {};
+    if (body.by) db.devices[String(body.by).slice(0, 80)] = { ver: String(body.appVer || '').slice(0, 40), at: Date.now() };
+    // мітки оператора ФОП «заведено в 1С» — на кожен ключ перемагає новіша
+    if (!db.fopMarks || typeof db.fopMarks !== 'object') db.fopMarks = {};
+    if (body.fopMarks && typeof body.fopMarks === 'object') {
+      for (const k in body.fopMarks) {
+        const inc = body.fopMarks[k]; if (!inc || typeof inc !== 'object') continue;
+        const ex = db.fopMarks[k];
+        if (!ex || (Number(inc.at) || 0) > (Number(ex.at) || 0)) db.fopMarks[k] = inc;
       }
     }
     mergeContacts(db, body.contacts);
@@ -432,21 +577,29 @@ async function handleApi(req, res, url){
     return sendJson(res, 200, { ok: true, warnBase: !!warnBase, stats,
       readings: out, keys: db.readings.map(keyOf), maxSrvAt: maxSrvAt(db), assignments: db.assignments, assignmentsAt: db.assignmentsAt || {}, contacts: db.contacts || {}, routes: db.routes || {}, baseSig: db.baseSig,
       closedAt: db.closedAt || 0, periodKey: db.periodKey || '', periodAt: db.periodAt || 0, swaps: db.swaps || {},
-      purgeBefore: db.purgeBefore || '', purgeAt: db.purgeAt || 0,
-      deletes: db.deletes || {}, hasBase: db.houses.length > 0 });
+      purgeBefore: db.purgeBefore || '', purgeAt: db.purgeAt || 0, baseAt: db.baseAt || (db.houses.length ? 1 : 0), ...baseStats(db),
+      deletes: db.deletes || {}, houseDels: db.houseDels || {}, fopMarks: db.fopMarks || {}, devices: db.devices || {}, hasBase: db.houses.length > 0 });
   }
   return sendJson(res, 404, { error: 'невідомий маршрут' });
 }
 
 function serveStatic(req, res, url){
-  let rel = decodeURIComponent(url.pathname);
+  const deny = () => { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('403'); };
+  let rel;
+  // некоректне %-кодування (напр. «/%») — 400, а не виняток, що валив увесь процес
+  try { rel = decodeURIComponent(url.pathname); } catch (e) { res.writeHead(400); return res.end('400'); }
+  if (rel.indexOf('\0') !== -1) return deny();
   if (rel === '/' || rel === '') rel = '/index.html';
-  // тека даних (db.json, users.json, config.json з ключем API, фото з
-  // персональними даними) НЕ віддається напряму — лише через /api
-  if (/^\/+arm-data(\/|$)/.test(rel)) { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('403'); }
-  // захист від виходу за межі теки
+  // захист від виходу за межі теки (роздільник обов'язковий: інакше сусідня
+  // тека «<корінь>-копія» теж пройшла б перевірку startsWith)
   const filePath = path.normalize(path.join(ROOT, rel));
-  if (!filePath.startsWith(ROOT)) { res.writeHead(403); return res.end('403'); }
+  if (filePath !== ROOT && !filePath.startsWith(ROOT + path.sep)) return deny();
+  // тека даних (db.json, users.json, config.json з ключем API, фото з
+  // персональними даними) і службові теки (.git тощо) НЕ віддаються напряму.
+  // Перевіряємо ВЖЕ нормалізований шлях і без урахування регістру та кінцевих
+  // крапок/пробілів: на Windows «/ARM-DATA/», «/arm-data./» чи «\» ведуть у ту саму теку.
+  const segs = path.relative(ROOT, filePath).split(/[\\/]+/).map(x => x.toLowerCase().replace(/[. ]+$/, ''));
+  if (segs.some(x => x === 'arm-data' || x.startsWith('.'))) return deny();
   fs.stat(filePath, (err, st) => {
     if (err || !st.isFile()) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('404'); }
     const ext = path.extname(filePath).toLowerCase();
@@ -456,7 +609,9 @@ function serveStatic(req, res, url){
 }
 
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
+  // Host не беремо з запиту: дивний заголовок робив new URL винятком і валив процес
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); } catch (e) { res.writeHead(400); return res.end('400'); }
   // Застосунок і API живуть на одному походженні — CORS-заголовків свідомо НЕМАЄ
   // (раніше стояло Access-Control-Allow-Origin: *, що дозволяло чужим сайтам
   // звертатись до API з браузера відвідувача).
@@ -465,8 +620,12 @@ const server = http.createServer((req, res) => {
     handleApi(req, res, url).catch(err => sendJson(res, 500, { error: String(err && err.message || err) }));
     return;
   }
-  serveStatic(req, res, url);
+  try { serveStatic(req, res, url); }
+  catch (err) { if (!res.headersSent) res.writeHead(500); res.end('500'); }
 });
+// Остання страховка: одна непередбачена помилка в обробці запиту не повинна
+// зупиняти сервер бригади — пишемо в журнал і працюємо далі.
+process.on('uncaughtException', (err) => { console.error('Помилка (сервер працює далі):', err && err.stack || err); });
 
 // Запускаємось лише коли файл виконано напряму (node server.js). При require
 // (юніт-тести merge-логіки в tests/) сервер не стартує і нічого не пише на диск.
@@ -477,4 +636,4 @@ if (require.main === module) {
     console.log('Ключ бригади: ' + brigadeKey());
   });
 }
-module.exports = { mergeReadings, mergeContacts, mergeRoutes, mergeStampedMap, mergeAssignments, ensureAsgStamps, keyOf, emptyDb, mergePurge, applyPurge, periodOf };
+module.exports = { mergeReadings, dedupeCopies, mergeContacts, mergeRoutes, mergeStampedMap, mergeAssignments, ensureAsgStamps, keyOf, emptyDb, mergePurge, applyPurge, periodOf, mergeHouses, mergeHouseDels, applyHouseDels, dropSwapStale, isSwappedOut };
