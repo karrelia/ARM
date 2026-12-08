@@ -138,6 +138,24 @@ const hs = (acc, id) => ({ id, account: acc, meterNo: 'M-' + acc, address: 'ву
     check('повторна синхронізація: нічого більше не прибирається', r7b.j.keys.length === 3 && JSON.parse(fs.readFileSync(path.join(arch7, af7[0]), 'utf8')).length === 1);
     S7.stop();
 
+    // ---------- 8. мітка серверного запису лише зростає ----------
+    // Годинник сервера «відстав» (корекція часу): останні мітки — у майбутньому.
+    // Нове показання мусить отримати БІЛЬШУ мітку, інакше телефон, що питає
+    // «новіше за мою останню», його ніколи не отримає.
+    const d8 = path.join(tmp, 'clock');
+    fs.mkdirSync(d8);
+    const future = Date.now() + 365 * 24 * 3600 * 1000;
+    fs.writeFileSync(path.join(d8, 'db.json'), JSON.stringify({ houses: [hs('В1', 1)],
+      readings: [Object.assign(rd('В1', '2026-11-01', 10), { srvAt: future })], deletes: {}, baseSig: 's8' }));
+    const S8 = await server(d8);
+    const p8 = await S8.api('/sync', { since: future, by: 'Тест', readings: [rd('В1', '2026-12-01', 20)] });
+    const q8 = await S8.api('/sync', { since: future, readings: [] });
+    check('годинник позаду: нове показання дістає більшу мітку', p8.status === 200 && p8.j.maxSrvAt > future
+      && q8.j.readings.some(r => r.cur === 20), p8.j && (p8.j.maxSrvAt - future) + ' ' + JSON.stringify(q8.j && q8.j.readings.map(r => r.cur)));
+    const p8b = await S8.api('/sync', { since: 0, by: 'Тест', readings: [rd('В1', '2026-12-02', 30), rd('В1', '2026-12-03', 31)] });
+    check('мітки не повторюються між запитами', p8b.j.maxSrvAt > p8.j.maxSrvAt, p8.j.maxSrvAt + ' → ' + p8b.j.maxSrvAt);
+    S8.stop();
+
     // ---------- 2. пошкоджений db.json ----------
     const d2 = path.join(tmp, 'corrupt');
     fs.mkdirSync(d2);

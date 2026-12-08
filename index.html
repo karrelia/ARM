@@ -2774,7 +2774,7 @@ class Component extends DCLogic {
   // робітника підхопив оновлення. Міняючи її, ОДНОЧАСНО оновіть APP_VERSION у
   // sw.js — звідти будується ім'я кешу оболонки, тож один bump і показує тост
   // «є оновлення», і скидає старий кеш. Парність перевіряє tests/check-app.js.
-  static get APP_VERSION(){ return '2026.12.08.3'; }
+  static get APP_VERSION(){ return '2026.12.08.5'; }
   // Коли service worker нової версії перебирає контроль (стара вкладка відкрита),
   // показуємо тост із кнопкою перезавантаження — інакше робітник тижнями ходить
   // зі старою оболонкою й ніхто цього не бачить.
@@ -3429,17 +3429,23 @@ class Component extends DCLogic {
         this.state.srvBase.rn = data.keys.length;
         const mf = this._missingFromServer(data.keys);
         this.state.srvBase.missing = mf.miss; this.state.srvBase.noHouse = mf.noHouse;
+        // Самовирівнювання: на сервері є показання для приладів НАШОГО довідника,
+        // яких тут немає (звичайне довантаження «новіше за» їх уже не принесе) —
+        // один раз за сеанс тихо довантажуємо все. Лише додає, нічого не видаляє.
+        if (mf.miss > 0 && !fullPull && !this._autoHealDone) { this._autoHealDone = true; this._fullPull = true; this._fullPullAuto = true; this._syncAgain = true; }
       }
       this._mergeContacts(data.contacts);
       this._mergeRoutes(data.routes);
       this._persist();
-      const lastPull = Math.max(this.state.lastPull || 0, data.maxSrvAt || 0);
+      const lastPull = this._nextPull(payload.since, data);
+      if (payload.since > 0 && lastPull === 0) this._syncAgain = true;   // сервер «у минулому» — одразу довантажити все
       this._saveSettings({ lastSyncAt: Date.now(), lastPull, assignments: this.state.assignments, assignmentsAt: this.state.assignmentsAt || {}, contacts: this.state.contacts, route: this.state.route, closedAt: this.state.closedAt || 0, periodKey: this.state.periodKey || '', periodAt: this.state.periodAt || 0, deletes: this.state.deletes || {}, swaps: this.state.swaps || {} });
       const patch = { cloudBusy: false, rev: this.state.rev + 1 };
       // тихо (автосинхронізація): без спливаючого повідомлення й без закриття панелі,
       // але дашборд оновиться сам (rev++). Показуємо тост лише коли є що показати.
-      if (fullPull) {
-        this._fullPull = false;
+      const autoFull = fullPull && !!this._fullPullAuto;
+      if (fullPull) { this._fullPull = false; this._fullPullAuto = false; }
+      if (fullPull && (!autoFull || res.added > 0)) {
         patch.importOpen = true; patch.importName = 'Показання з сервера';
         patch.importMeta = 'довантажено +' + res.added + ' показань' + (res.updated ? ' · оновлено ' + res.updated : '')
           + (res.skipped ? ' · ' + res.skipped + ' не мають приладу в довіднику (лишаються на сервері)' : '') + ' · нічого не видалено';
@@ -3458,7 +3464,7 @@ class Component extends DCLogic {
       if (this._syncAgain) { this._syncAgain = false; this._kickSync(); }
     } catch (err) {
       this._syncAgain = false;   // без зв'язку не крутимо повтори — наступний тік автосинхронізації
-      this._fullPull = false;
+      this._fullPull = false; this._fullPullAuto = false;
       this.setState({ cloudBusy: false, ...(silent ? {} : { importError: 'Синхронізація не вдалася: ' + this._errText(err) }) });
     }
   }
@@ -3702,8 +3708,27 @@ class Component extends DCLogic {
   // Скільки показань сервера немає на пристрої: miss — для приладів довідника
   // (їх довантажить «Довантажити всі»), noHouse — для особових, яких у довіднику
   // немає (такі показання лишаються на сервері, на пристрій їх нікуди покласти)
+  // Мітка для наступного довантаження («новіше за»). Якщо найбільша мітка
+  // сервера МЕНША за ту, з якої ми питали, — сервер «у минулому» (відновили з
+  // копії, перенесли на інший): тоді наступного разу довантажуємо ВСЕ (злиття
+  // не дублює й нічого не видаляє), інакше нове з нього до нас не дійшло б.
+  _nextPull(sent, data){
+    const m = Number(data && data.maxSrvAt);
+    if (!(m >= 0)) return Math.max(this.state.lastPull || 0, sent || 0);   // старий сервер без мітки
+    if ((sent || 0) > 0 && m < sent) return 0;
+    return m;
+  }
+  // № лічильника → прилад, лише для номерів, що в довіднику ЄДИНІ (з номерами
+  // до заміни); неоднозначний номер — ні до кого (краще пропустити, ніж приписати чуже)
+  _meterIndex(){
+    const m = {}, dup = new Set();
+    const put = (no, h) => { const k = this._normAddr(no); if (!k) return; if (m[k] && m[k] !== h) dup.add(k); else m[k] = h; };
+    this.db.houses.forEach(h => { put(h.meterNo, h); (Array.isArray(h.meterSwaps) ? h.meterSwaps : []).forEach(w => put(w && w.oldNo, h)); });
+    dup.forEach(k => { delete m[k]; });
+    return m;
+  }
   _missingFromServer(keys){
-    const km = this._houseKeyMap(), full = new Set(), legNoM = new Set(), leg = new Set(), accs = new Set();
+    const km = this._houseKeyMap(), full = new Set(), legNoM = new Set(), leg = new Set(), accs = new Set(), byMeter = this._meterIndex();
     this.db.houses.forEach(h => { const a = this._normAddr(h.account); if (a) accs.add(a); });
     this.db.readings.forEach(r => { const d = this._rid(r, km);
       const lk = this._legacyReadKey(d.account, r.date, d.wt, r.isControl);
@@ -3711,7 +3736,8 @@ class Component extends DCLogic {
     let miss = 0, noHouse = 0;
     this._srvKeys(keys).forEach(k => { if (full.has(k)) return; const lk = k.slice(0, k.lastIndexOf('|'));
       if ((k.endsWith('|') && leg.has(lk)) || legNoM.has(lk)) return;
-      const p = k.split('|'); if (!accs.has(p.slice(0, p.length - 4).join('|'))) noHouse++; else miss++; });
+      const p = k.split('|');
+      if (accs.has(p.slice(0, p.length - 4).join('|')) || byMeter[p[p.length - 1]]) miss++; else noHouse++; });
     return { miss, noHouse };
   }
 
@@ -4003,7 +4029,7 @@ class Component extends DCLogic {
       const data = await resp.json();
       this._mergeReadings(data.readings || []);
       this._mergeAssignments(data.assignments, data.assignmentsAt);
-      const lastPull = Math.max(this.state.lastPull || 0, data.maxSrvAt || 0);
+      const lastPull = this._nextPull(this.state.lastPull || 0, data);
       this._persist(); this._saveSettings({ lastPull, assignments: this.state.assignments, assignmentsAt: this.state.assignmentsAt || {} });
       this.setState({ cloudBusy: false, importOpen: true, importName: 'Завдання', importMeta: 'збережено на сервері', rev: this.state.rev + 1 });
     } catch (err) { this.setState({ cloudBusy: false, importError: 'Не вдалося зберегти завдання: ' + this._errText(err) }); }
@@ -5017,6 +5043,7 @@ class Component extends DCLogic {
       byAccWtM[a + '|' + this._meterKind(h) + '|' + this._normAddr(h.meterNo)] = h;
       if (!byAccWt[a + '|' + this._meterKind(h)]) byAccWt[a + '|' + this._meterKind(h)] = h;
       if (!byAcc[a]) byAcc[a] = h; } });
+    const byMeter = this._meterIndex();
     let added = 0, updated = 0, conflicts = 0, skipped = 0;
     const index = {}, legacyIndex = {};
     this.db.readings.forEach(r => { const d = this._rid(r, km);
@@ -5031,7 +5058,11 @@ class Component extends DCLogic {
       const a = this._normAddr(inc.account);
       const h = byAccWtM[a + '|' + iwt + '|' + this._normAddr(inc.meterNo)]
         || (inc.meterNo ? byAccM[a + '|' + this._normAddr(inc.meterNo)] : null)
-        || byAccWt[a + '|' + iwt] || byAcc[a];
+        || byAccWt[a + '|' + iwt] || byAcc[a]
+        // особовий записано інакше (описка в акті, змінили префікс «П»), але №
+        // лічильника збігається з ЄДИНИМ приладом довідника — це його показання.
+        // Серверну адресу (srvId) не міняємо: на сервері воно лишається як є.
+        || (inc.meterNo ? byMeter[this._normAddr(inc.meterNo)] : null);
       if (!h) { skipped++; return; }                                  // абонента немає в базі
       // ключ — за номером САМОГО показання (після заміни приладу на будинку
       // лежать записи двох різних лічильників, і номер будинку тут не годиться)

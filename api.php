@@ -584,8 +584,19 @@ function dedupe_copies(&$db) {
     $db['readings'] = $kept;
     return count($gone);
 }
+// Мітка серверного запису (srvAt) — СТРОГО зростає від запису до запису, навіть
+// якщо годинник сервера відскочив назад або два записи в одну мілісекунду.
+// Телефони довантажують «новіше за мою останню мітку»: мітка, що не зросла,
+// означала б показання, яке до них уже ніколи не дійде.
+function srv_stamp(&$db) {
+    $n = round(microtime(true) * 1000); // мс, як Date.now()
+    $floor = max_srv_at($db);
+    if ($n <= $floor) $n = $floor + 1;
+    $db['srvSeq'] = $n;
+    return $n;
+}
 function merge_readings(&$db, $incoming) {
-    $now = round(microtime(true) * 1000); // мс, як Date.now()
+    $now = null;                          // мітка — лише якщо справді щось записуємо
     $index = array(); $legacyIndex = array();
     foreach ($db['readings'] as $i => $r) { $index[key_of($r)] = $i;
         $lk = legacy_key_of($r); if (!isset($legacyIndex[$lk])) $legacyIndex[$lk] = $i; }
@@ -605,7 +616,7 @@ function merge_readings(&$db, $incoming) {
             if (isset($legacyIndex[$lk]) && empty($db['readings'][$legacyIndex[$lk]]['meterNo'])) $slot = $legacyIndex[$lk];
         }
         if ($slot === null) {
-            $rec['srvAt'] = $now;
+            $rec['srvAt'] = $now !== null ? $now : ($now = srv_stamp($db));
             $db['readings'][] = $rec;
             $index[$k] = count($db['readings']) - 1;
             $added++;
@@ -614,7 +625,7 @@ function merge_readings(&$db, $incoming) {
             $differ = (($ex['cur'] ?? null) !== ($rec['cur'] ?? null)) || (($ex['prev'] ?? null) !== ($rec['prev'] ?? null));
             if ((($rec['at'] ?? 0) > ($ex['at'] ?? 0))) {
                 foreach ($rec as $kk => $vv) $ex[$kk] = $vv;
-                $ex['srvAt'] = $now;
+                $ex['srvAt'] = $now !== null ? $now : ($now = srv_stamp($db));
                 $updated++;
                 if ($differ) $conflicts++;
             } elseif ($differ) { $conflicts++; }
@@ -723,8 +734,10 @@ function apply_house_dels(&$db) {
     return $n;
 }
 function base_acts($db) { $n = 0; foreach (($db['houses'] ?? array()) as $h) if (trim((string)($h['act'] ?? '')) !== '') $n++; return $n; }
+// найбільша мітка сервера: з показань і з лічильника записів (видалення
+// найсвіжішого показання не «відкочує» мітку назад)
 function max_srv_at($db) {
-    $m = 0;
+    $m = (float)($db['srvSeq'] ?? 0);
     foreach ($db['readings'] as $r) if (($r['srvAt'] ?? 0) > $m) $m = $r['srvAt'];
     return $m;
 }

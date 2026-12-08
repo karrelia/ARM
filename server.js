@@ -287,8 +287,19 @@ function dedupeCopies(db){
   db.readings = kept;
   return gone.length;
 }
+// Мітка серверного запису (srvAt) — СТРОГО зростає від запису до запису, навіть
+// якщо годинник сервера відскочив назад або два записи в одну мілісекунду
+// (телефони довантажують «новіше за мою останню мітку»). Як srv_stamp в api.php.
+function srvStamp(db){
+  let n = Date.now();
+  const floor = maxSrvAt(db);
+  if (n <= floor) n = floor + 1;
+  db.srvSeq = n;
+  return n;
+}
 function mergeReadings(db, incoming){
-  const now = Date.now();
+  let now = null;                       // мітка — лише якщо справді щось записуємо
+  const stamp = () => (now !== null ? now : (now = srvStamp(db)));
   const index = {}, legacyIndex = {};
   db.readings.forEach(r => { index[keyOf(r)] = r; const lk = legacyKeyOf(r); if (!legacyIndex[lk]) legacyIndex[lk] = r; });
   let added = 0, updated = 0, conflicts = 0, skipped = 0;
@@ -305,10 +316,10 @@ function mergeReadings(db, incoming){
       const cand = legacyIndex[legacyKeyOf(rec)];
       if (cand && !cand.meterNo) ex = cand;
     }
-    if (!ex) { rec.srvAt = now; db.readings.push(rec); index[k] = rec; added++; }
+    if (!ex) { rec.srvAt = stamp(); db.readings.push(rec); index[k] = rec; added++; }
     else {
       const differ = ex.cur !== rec.cur || ex.prev !== rec.prev;
-      if ((rec.at || 0) > (ex.at || 0)) { Object.keys(rec).forEach(kk => { ex[kk] = rec[kk]; }); ex.srvAt = now; updated++; if (differ) conflicts++; }
+      if ((rec.at || 0) > (ex.at || 0)) { Object.keys(rec).forEach(kk => { ex[kk] = rec[kk]; }); ex.srvAt = stamp(); updated++; if (differ) conflicts++; }
       else if (differ) conflicts++;
     }
   });
@@ -404,7 +415,9 @@ function applyHouseDels(db){
   return before - db.houses.length;
 }
 function baseStats(db){ const hs = db.houses || []; return { baseN: hs.length, baseActs: hs.filter(h => String((h && h.act) || '').trim()).length }; }
-function maxSrvAt(db){ let m = 0; db.readings.forEach(r => { if ((r.srvAt || 0) > m) m = r.srvAt; }); return m; }
+// найбільша мітка сервера: з показань і з лічильника записів (видалення
+// найсвіжішого показання не «відкочує» мітку назад)
+function maxSrvAt(db){ let m = Number(db.srvSeq) || 0; db.readings.forEach(r => { if ((r.srvAt || 0) > m) m = r.srvAt; }); return m; }
 
 // ---------- HTTP ----------
 function sendJson(res, code, obj){
@@ -636,4 +649,4 @@ if (require.main === module) {
     console.log('Ключ бригади: ' + brigadeKey());
   });
 }
-module.exports = { mergeReadings, dedupeCopies, mergeContacts, mergeRoutes, mergeStampedMap, mergeAssignments, ensureAsgStamps, keyOf, emptyDb, mergePurge, applyPurge, periodOf, mergeHouses, mergeHouseDels, applyHouseDels, dropSwapStale, isSwappedOut };
+module.exports = { mergeReadings, dedupeCopies, srvStamp, maxSrvAt, mergeContacts, mergeRoutes, mergeStampedMap, mergeAssignments, ensureAsgStamps, keyOf, emptyDb, mergePurge, applyPurge, periodOf, mergeHouses, mergeHouseDels, applyHouseDels, dropSwapStale, isSwappedOut };

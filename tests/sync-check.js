@@ -628,6 +628,51 @@ async function syncNow(d) {
     check('показання без виду обліку дійшло на телефон і не вважається відсутнім', nowt.has && nowt.miss === 0 && nowt.pend === 0, JSON.stringify(nowt));
     check('телефон не надсилає його повторно — на сервері без копії', nwAfter === nwBefore && srvReadings({ by: 'Стара версія', cur: 777 }) === 1, nwBefore + ' → ' + nwAfter);
 
+    // ---------- 10с. сервер «у минулому» (відновили з копії) ----------
+    // Мітка телефона новіша за все на сервері: раніше він питав «новіше за
+    // мою мітку» й нових показань із сервера вже не отримував. Тепер — помічає
+    // й довантажує все.
+    await B.run(a => { a.setState({ lastPull: Date.now() + 365 * 24 * 3600 * 1000 }); a._saveSettings({ lastPull: a.state.lastPull }); });
+    await A.run(async (a) => {
+      const h = a.db.houses.find(q => q.account === 'Т005');
+      a.tapMeter(h); await new Promise(r => setTimeout(r, 150));
+      a.setState({ eCur: '4321', eDate: '2026-12-05' }); await new Promise(r => setTimeout(r, 100));
+      a.saveReading(); await new Promise(r => setTimeout(r, 150));
+    });
+    await syncNow(A); await syncNow(B); await syncNow(B);
+    const past = await B.run(a => ({ has: a.db.readings.some(r => r.cur === 4321), lastPull: a.state.lastPull }));
+    check('сервер «у минулому»: телефон довантажує нове, а не чекає вічно', past.has && past.lastPull < Date.now() + 3600 * 1000, JSON.stringify(past));
+
+    // ---------- 10т. особовий записано інакше, № лічильника — той самий ----------
+    // На справжньому сервері: «10049» замість «П10049», описка «НЕЗВЛЕЖНОСТІ».
+    // Стара версія такі показання пропускала («немає приладу в довіднику»), а
+    // довантаження «новіше за» їх більше не приносило. Тепер: зіставлення за №
+    // лічильника, а телефон, якому чогось бракує, сам довантажує все.
+    const t5 = await B.run(a => { const h = a.db.houses.find(q => q.account === 'Т005'); return { id: h.id, no: h.meterNo }; });
+    await B.run(a => { a._meterIndex = () => ({}); a._autoHealDone = true; });     // як стара версія
+    await apiSync({ since: 0, by: 'Акт', readings: [{ account: 'Т-005', wt: 'kom', meterNo: t5.no, date: '2026-12-06', isControl: false, cur: 6543, prev: 6500, src: 'field', by: 'Акт', at: Date.now() }] });
+    await syncNow(B);
+    const oldWay = await B.run(a => a.db.readings.some(r => r.cur === 6543));
+    const nTypo = (await apiSync({ since: 0, readings: [] })).keys.length;
+    await B.run(a => { delete a._meterIndex; a._autoHealDone = false; });          // оновились
+    // і саме тоді робітник вносить СВОЄ показання — воно мусить піти на сервер,
+    // як завжди (самовирівнювання — звичайна синхронізація: спершу відправка)
+    await B.run(async (a) => {
+      const h = a.db.houses.find(q => q.account === 'Т002');
+      a.tapMeter(h); await new Promise(r => setTimeout(r, 150));
+      a.setState({ eCur: '7654', eDate: '2026-12-07' }); await new Promise(r => setTimeout(r, 100));
+      a.saveReading(); await new Promise(r => setTimeout(r, 150));
+    });
+    await syncNow(B); await syncNow(B);
+    const typo = await B.run((a, id) => { const r = a.db.readings.find(x => x.cur === 6543);
+      return { has: !!r, house: r && r.houseId === id, miss: a.state.srvBase.missing, noHouse: a.state.srvBase.noHouse, pend: a._pendingCount() }; }, t5.id);
+    const nTypo2 = (await apiSync({ since: 0, readings: [] })).keys.length;
+    check('особовий з опискою: стара логіка показання пропускала (умова тесту)', !oldWay);
+    check('після оновлення телефон сам довантажив його до приладу з тим самим №', typo.has && typo.house && typo.miss === 0 && typo.noHouse === 0 && typo.pend === 0, JSON.stringify(typo));
+    check('на сервері без копії — показання лишилось під своїм особовим', nTypo2 === nTypo + 1 && srvReadings({ by: 'Акт', cur: 6543 }) === 1, nTypo + ' → ' + nTypo2 + ' (+1 — нове показання робітника)');
+    check('показання робітника, внесене під час самовирівнювання, — на сервері', srvReadings({ by: 'Робітник Тест', cur: 7654 }) === 1 && typo.pend === 0,
+      'на сервері: ' + srvReadings({ by: 'Робітник Тест', cur: 7654 }) + ', у черзі: ' + typo.pend);
+
     // ---------- 11. помилок JS немає ----------
     check('немає JS-помилок (старший)', A.errors.length === 0, A.errors.slice(0, 2).join(' | '));
     check('немає JS-помилок (робітник)', B.errors.length === 0, B.errors.slice(0, 2).join(' | '));

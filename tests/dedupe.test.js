@@ -49,3 +49,36 @@ test('dedupeCopies: різне фото чи автор — не копія', ()
 });
 
 test.after(() => { try { fs.rmSync(DATA, { recursive: true, force: true }); } catch (e) {} });
+
+// ---------- мітка серверного запису (srvAt) лише зростає ----------
+const { srvStamp, maxSrvAt } = require('../server.js');
+test('srvAt зростає навіть у ту саму мілісекунду й коли годинник відскочив назад', () => {
+  const db = emptyDb();
+  const real = Date.now;
+  try {
+    Date.now = () => 1000;
+    mergeReadings(db, [{ account: 'А', date: '2026-12-01', wt: 'kom', cur: 1, at: 1 }]);
+    mergeReadings(db, [{ account: 'А', date: '2026-12-02', wt: 'kom', cur: 2, at: 1 }]);   // та сама мс
+    Date.now = () => 500;                                                                    // годинник назад
+    mergeReadings(db, [{ account: 'А', date: '2026-12-03', wt: 'kom', cur: 3, at: 1 }]);
+  } finally { Date.now = real; }
+  const s = db.readings.map(r => r.srvAt);
+  assert.ok(s[0] < s[1] && s[1] < s[2], 'мітки: ' + s.join(','));
+  assert.equal(maxSrvAt(db), s[2]);
+});
+test('видалення найсвіжішого показання не відкочує мітку сервера назад', () => {
+  const db = emptyDb();
+  mergeReadings(db, [{ account: 'А', date: '2026-12-01', wt: 'kom', cur: 1, at: 1 }]);
+  const m = maxSrvAt(db);
+  db.readings = [];
+  assert.equal(maxSrvAt(db), m);
+  assert.ok(srvStamp(db) > m);
+});
+test('повтор без змін не рухає мітку', () => {
+  const db = emptyDb();
+  const rec = { account: 'А', date: '2026-12-01', wt: 'kom', cur: 1, at: 1 };
+  mergeReadings(db, [rec]);
+  const m = maxSrvAt(db);
+  mergeReadings(db, [{ ...rec }]);
+  assert.equal(maxSrvAt(db), m);
+});
