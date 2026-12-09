@@ -728,7 +728,7 @@ window.addEventListener('appinstalled', function () {
         <div style="font-size:var(--t150);font-weight:800;color:var(--ink);margin-bottom:3px">{{ anTitle }}</div>
         <div style="font-size:var(--t120);font-weight:600;color:var(--muted);margin-bottom:10px">{{ anSub }}</div>
         <sc-if value="{{ anCanXls }}" hint-placeholder-val="{{ false }}">
-        <button id="anXlsBtn" onClick="{{ anXls }}" style="display:flex;align-items:center;justify-content:center;gap:7px;width:100%;height:40px;border-radius:12px;border:1px solid var(--primBd);background:var(--primTint);color:var(--primary);font-size:var(--t118);font-weight:800;cursor:pointer;margin-bottom:14px">⭳ Excel — котельні й будинки за {{ anMonthLabel }}</button>
+        <button id="anXlsBtn" onClick="{{ anXls }}" style="display:flex;align-items:center;justify-content:center;gap:7px;width:100%;height:40px;border-radius:12px;border:1px solid var(--primBd);background:var(--primTint);color:var(--primary);font-size:var(--t118);font-weight:800;cursor:pointer;margin-bottom:14px">⭳ Excel — котельні й усі показники за {{ anMonthLabel }}</button>
         </sc-if>
 
         <sc-if value="{{ anEmpty }}" hint-placeholder-val="{{ false }}">
@@ -2774,7 +2774,7 @@ class Component extends DCLogic {
   // робітника підхопив оновлення. Міняючи її, ОДНОЧАСНО оновіть APP_VERSION у
   // sw.js — звідти будується ім'я кешу оболонки, тож один bump і показує тост
   // «є оновлення», і скидає старий кеш. Парність перевіряє tests/check-app.js.
-  static get APP_VERSION(){ return '2026.12.08.5'; }
+  static get APP_VERSION(){ return '2026.12.09.1'; }
   // Коли service worker нової версії перебирає контроль (стара вкладка відкрита),
   // показуємо тост із кнопкою перезавантаження — інакше робітник тижнями ходить
   // зі старою оболонкою й ніхто цього не бачить.
@@ -7443,24 +7443,69 @@ class Component extends DCLogic {
       const tLoad = boilers.reduce((a, b) => a + (b.load || 0), 0);
       top.push([], ['', 'Разом', boilers.reduce((a, b) => a + b.n, 0), this.r2(total), total > 0 ? 100 : '', nz(tLoad ? this.r3(tLoad) : null), tLoad > 0 ? this.r3(total / tLoad) : '']);
       add('Котельні', top, [5, 30, 10, 14, 10, 13, 18]);
-      // шар 2 — будинки кожної котельні
-      boilers.slice().sort(sortB).forEach(b => {
-        const aoa = [title(b.boiler), [],
-          ['№', 'Адреса', 'Особовий', 'Власник', '№ лічильника', 'Приладів', 'Спожито, Гкал', 'Частка в котельні, %', 'ТН, Гкал/год', 'Питомі, Гкал/од. ТН']];
-        b.buildings.slice().sort(sortH).forEach((x, i) => {
-          const h = x.house || {};
-          aoa.push([i + 1, x.address || h.address || '', String(h.account || h.code || ''), h.owner || '', String(h.meterNo || ''),
-            x.meters, x.gcal, pct(x.gcal, b.fact), nz(x.heatLoad || null), nz(x.pyt)]);
+      // шар 2 — по аркушу на котельню: УСІ показники приладів за обраний місяць,
+      // як в «Архів у Excel» (рядок на показання), згруповані по будинках у тому
+      // ж порядку, що й на екрані. Зведення будинку (обсяг, частка, ТН, питомі)
+      // стоїть у першому рядку будинку, щоб сума колонки не задвоювалась.
+      // Прилади котельні — усі (і розподільчі, для довідки): обсяг будинку, як
+      // і на екрані, рахується лише за комерційними.
+      const bldKey = (h) => this._normAddr(h.address) || ('#' + h.id);
+      const byBoilerH = {};
+      this.db.houses.forEach(h => {
+        if (!this._housePeriodRows(h.id, key).length) return;
+        const bk = h.boiler || '—';
+        (byBoilerH[bk] || (byBoilerH[bk] = [])).push(h);
+      });
+      const sheets = boilers.slice().sort(sortB);
+      const coll = this._coll();
+      Object.keys(byBoilerH).filter(bk => !byB[bk]).sort((a, b) => coll.compare(a, b))
+        .forEach(bk => sheets.push({ boiler: bk, fact: 0, load: 0, pyt: null, n: 0, buildings: [] }));
+      const archHead = this._archHeader();
+      const sumHead = ['Будинок: спожито, Гкал', 'Частка в котельні, %', 'ТН, Гкал/год', 'Питомі, Гкал/од. ТН'];
+      const blank = archHead.map(() => '');
+      let nReadings = 0;
+      sheets.forEach(b => {
+        const aoa = [title(b.boiler), [], ['№ буд.'].concat(archHead, sumHead)];
+        // будинки в порядку екрана, далі ті, де за місяць лише нульові/розподільчі показання
+        const order = b.buildings.slice().sort(sortH);
+        const bldByKey = new Map(order.map(x => [x.key, x]));
+        const groups = new Map(order.map(x => [x.key, []]));
+        const rest = [];
+        (byBoilerH[b.boiler] || []).forEach(h => {
+          const k = bldKey(h);
+          if (!groups.has(k)) { groups.set(k, []); rest.push(k); }
+          groups.get(k).push(h);
         });
-        aoa.push([], ['', 'Разом', '', '', '', b.buildings.reduce((a, x) => a + x.meters, 0), b.fact, b.fact > 0 ? 100 : '', nz(b.load || null), nz(b.pyt)]);
-        const ws = add(b.boiler, aoa, [5, 32, 16, 34, 14, 9, 14, 12, 13, 18]);
+        rest.sort((ka, kb) => { const ha = groups.get(ka)[0], hb = groups.get(kb)[0];
+          return this._cmpAddr(ha.address || '', hb.address || '', ha.owner, hb.owner); });
+        const keys = order.map(x => x.key).concat(rest);
+        keys.forEach((k, i) => {
+          const bld = bldByKey.get(k);
+          // комерційні спершу, далі за власником і особовим; показання — за датою
+          const hs = groups.get(k).slice().sort((ha, hb) => (this._meterKind(ha) === 'rozp') - (this._meterKind(hb) === 'rozp')
+            || this._cmpAddr(ha.address || '', hb.address || '', ha.owner, hb.owner) || coll.compare(String(ha.account || ''), String(hb.account || '')));
+          let first = true;
+          hs.forEach(h => {
+            this._housePeriodRows(h.id, key).slice()
+              .sort((ra, rb) => (ra.date < rb.date ? -1 : (ra.date > rb.date ? 1 : (ra.id || 0) - (rb.id || 0))))
+              .forEach(r => {
+                const sum = (first && bld) ? [bld.gcal, pct(bld.gcal, b.fact), nz(bld.heatLoad || null), nz(bld.pyt)] : ['', '', '', ''];
+                aoa.push([first ? i + 1 : ''].concat(this._archRow(r, h), sum));
+                first = false; nReadings++;
+              });
+          });
+        });
+        const tot = blank.slice(); tot[1] = 'Разом по котельні';
+        aoa.push([], [''].concat(tot, [b.fact, b.fact > 0 ? 100 : '', nz(b.load || null), nz(b.pyt)]));
+        const ws = add(b.boiler, aoa, [6].concat(this._archCols(archHead).map(c => c.wch), [14, 12, 13, 18]));
         // особовий і № лічильника — текстом (нулі спереду)
-        for (let r = 3; r < aoa.length; r++) [2, 4].forEach(c => { const cell = ws[XLSX.utils.encode_cell({ r, c })]; if (cell && cell.v !== '') { cell.t = 's'; cell.v = String(cell.v); cell.z = '@'; } });
+        for (let r = 3; r < aoa.length; r++) [1, 4].forEach(c => { const cell = ws[XLSX.utils.encode_cell({ r, c })]; if (cell && cell.v !== '') { cell.t = 's'; cell.v = String(cell.v); cell.z = '@'; } });
       });
       const out = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
       this._downloadBlob(new Blob([out], { type: 'application/octet-stream' }), 'teplo-analityka-' + key + '.xlsx');
-      this.setState({ importOpen: true, importError: '', importName: 'Аналітика', importMeta: 'вигружено: ' + boilers.length + ' котелень, '
-        + boilers.reduce((a, b) => a + b.n, 0) + ' будинків за ' + this._monthLabel(key) });
+      this.setState({ importOpen: true, importError: '', importName: 'Аналітика', importMeta: 'вигружено: ' + sheets.length + ' котелень, '
+        + boilers.reduce((a, b) => a + b.n, 0) + ' будинків, ' + nReadings + ' ' + this._plural(nReadings, 'показання', 'показання', 'показань')
+        + ' за ' + this._monthLabel(key) });
     } catch (e) {
       this.setState({ importError: 'Не вдалося сформувати Excel аналітики: ' + (e && e.message || e) });
     }
@@ -7936,6 +7981,29 @@ class Component extends DCLogic {
     return { head: C.map(c => ({ t: c[0], al: c[2] || 'right' })), rows,
       cols: C.map(c => c[1] + 'px').join(' '), w: C.reduce((a, c) => a + c[1], 0) + 'px' };
   }
+  // Рядок «Архіву показань» у Excel: усі параметри приладу одного показання.
+  // Спільний для «Архів у Excel» та аркушів котелень у вигрузці аналітики —
+  // щоб колонки й формати в обох файлах були однакові.
+  _archHeader(){
+    return ['Особовий рахунок', 'Адреса', 'Власник', '№ лічильника', 'Клас приладу', 'Дата зняття', 'Час', 'Звітний місяць',
+      'ТЕ попередній', 'ТЕ поточний', 'ТЕ різниця', 'Од. приладу', 'Спожито, Гкал',
+      'Вода попер., м³', 'Вода поточ., м³', 'Вода різн., м³', 'Наробіток попер.', 'Наробіток поточ.', 'Наробіток різн.',
+      'Простій попер., год', 'Простій поточ., год', 'Простій різн., год', 'Витрати теплоносія', 'Миттєва потужність',
+      'Температура вхід, °C', 'Температура вихід, °C', 'Водомір попер., м³', 'Водомір поточ., м³', 'Водомір різн., м³',
+      'Тривалість, год', 't сер., °C', 'Хто знімав', 'Метод 1С'];
+  }
+  _archRow(r, h){
+    const x = (v) => v == null ? '' : v, v = this._archVals(r);
+    h = h || {};
+    return [String(h.account || ''), String(h.address || ''), String(h.owner || ''), String(r.meterNo || h.meterNo || ''), this._kindLabel(h),
+      this._fmtDateUa(r.date), r.time || '', this._monthLabel(this._rPeriod(r)),
+      x(v.te.p), x(v.te.c), x(v.te.d), r.unit || h.unit || 'Гкал', x(v.gcal),
+      x(v.voda.p), x(v.voda.c), x(v.voda.d), x(v.robota.p), x(v.robota.c), x(v.robota.d),
+      x(v.prostiy.p), x(v.prostiy.c), x(v.prostiy.d), x(v.vytraty), x(v.potuzhnist), x(v.tVhid), x(v.tVyhid),
+      x(v.vodomir.p), x(v.vodomir.c), x(v.vodomir.d), x(v.duration), x(v.tAvg),
+      r.src === 'field' ? (r.by || '') : 'база', h.m1c || ''];
+  }
+  _archCols(head){ return head.map((hd, i) => ({ wch: [16, 30, 26, 14, 12, 11, 7, 14][i] || Math.max(10, Math.min(18, hd.length)) })); }
   async exportArchive(houses, from, to){
     if (!this.db || !houses || !houses.length) return;
     try {
@@ -7946,27 +8014,12 @@ class Component extends DCLogic {
       rs.sort((a, b) => { const ha = ids.get(String(a.houseId)), hb = ids.get(String(b.houseId));
         return this._cmpAddr(ha.address || '', hb.address || '', ha.owner, hb.owner) || coll.compare(String(ha.account || ''), String(hb.account || ''))
           || (a.date < b.date ? -1 : (a.date > b.date ? 1 : a.id - b.id)); });
-      const x = (v) => v == null ? '' : v;
-      const aoa = [['Особовий рахунок', 'Адреса', 'Власник', '№ лічильника', 'Клас приладу', 'Дата зняття', 'Час', 'Звітний місяць',
-        'ТЕ попередній', 'ТЕ поточний', 'ТЕ різниця', 'Од. приладу', 'Спожито, Гкал',
-        'Вода попер., м³', 'Вода поточ., м³', 'Вода різн., м³', 'Наробіток попер.', 'Наробіток поточ.', 'Наробіток різн.',
-        'Простій попер., год', 'Простій поточ., год', 'Простій різн., год', 'Витрати теплоносія', 'Миттєва потужність',
-        'Температура вхід, °C', 'Температура вихід, °C', 'Водомір попер., м³', 'Водомір поточ., м³', 'Водомір різн., м³',
-        'Тривалість, год', 't сер., °C', 'Хто знімав', 'Метод 1С']];
-      rs.forEach(r => {
-        const h = ids.get(String(r.houseId)), v = this._archVals(r);
-        aoa.push([String(h.account || ''), String(h.address || ''), String(h.owner || ''), String(r.meterNo || h.meterNo || ''), this._kindLabel(h),
-          this._fmtDateUa(r.date), r.time || '', this._monthLabel(this._rPeriod(r)),
-          x(v.te.p), x(v.te.c), x(v.te.d), r.unit || h.unit || 'Гкал', x(v.gcal),
-          x(v.voda.p), x(v.voda.c), x(v.voda.d), x(v.robota.p), x(v.robota.c), x(v.robota.d),
-          x(v.prostiy.p), x(v.prostiy.c), x(v.prostiy.d), x(v.vytraty), x(v.potuzhnist), x(v.tVhid), x(v.tVyhid),
-          x(v.vodomir.p), x(v.vodomir.c), x(v.vodomir.d), x(v.duration), x(v.tAvg),
-          r.src === 'field' ? (r.by || '') : 'база', h.m1c || '']);
-      });
+      const aoa = [this._archHeader()];
+      rs.forEach(r => aoa.push(this._archRow(r, ids.get(String(r.houseId)))));
       const ws = XLSX.utils.aoa_to_sheet(aoa);
       const range = XLSX.utils.decode_range(ws['!ref']);
       for (let Rw = 1; Rw <= range.e.r; Rw++) [0, 3].forEach(c => { const cell = ws[XLSX.utils.encode_cell({ r: Rw, c })]; if (cell) { cell.t = 's'; cell.v = String(cell.v); cell.z = '@'; } });
-      ws['!cols'] = aoa[0].map((hd, i) => ({ wch: [16, 30, 26, 14, 12, 11, 7, 14][i] || Math.max(10, Math.min(18, hd.length)) }));
+      ws['!cols'] = this._archCols(aoa[0]);
       ws['!freeze'] = { xSplit: 0, ySplit: 1 };
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, 'Архів');
